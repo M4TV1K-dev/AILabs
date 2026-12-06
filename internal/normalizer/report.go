@@ -10,17 +10,26 @@ import (
 var (
 	// Regex to strip thinking process artifacts if they leak
 	thinkingBlockRegex = regexp.MustCompile(`(?s)Thinking Process:.*?(?:Let's assemble the text\.?|Ready to generate\.?|\n\n###|\n\n\*\*)`)
+	thinkTagRegex      = regexp.MustCompile(`(?is)<think>.*?</think>`)
 )
 
-// CleanAIOutput extracts clean Russian text and strips reasoning boilerplate
+// CleanAIOutput extracts clean Russian Markdown text and strips reasoning boilerplate
 func CleanAIOutput(raw string) string {
 	cleaned := strings.TrimSpace(raw)
 	if cleaned == "" {
 		return ""
 	}
 
+	// 0. Strip <think>...</think> blocks if leaked by reasoning models (Qwen3, DeepSeek-R1)
+	cleaned = strings.TrimSpace(thinkTagRegex.ReplaceAllString(cleaned, ""))
+	if openIdx := strings.Index(strings.ToLower(cleaned), "<think>"); openIdx != -1 {
+		// Unclosed <think> tag: keep only what follows </think> or precedes <think>
+		cleaned = strings.TrimSpace(cleaned[:openIdx])
+	}
+
 	// 1. If contains Thinking Process or internal monologue, extract Russian draft
-	if strings.Contains(cleaned, "Thinking Process:") || strings.Contains(cleaned, "Thinking Process") {
+	hasThinkingProcess := strings.Contains(cleaned, "Thinking Process:") || strings.Contains(cleaned, "Thinking Process")
+	if hasThinkingProcess {
 		// Prefer the final revised draft if present
 		draftMarkers := []string{"*Revised Draft:*", "Revised Draft:", "*Draft:*", "Draft:"}
 		for _, dm := range draftMarkers {
@@ -92,24 +101,94 @@ func CleanAIOutput(raw string) string {
 			"Final check",
 			"Ready to output",
 			"Ready to generate",
-			"```",
 		}
 		for _, em := range endMarkers {
 			if pos := strings.Index(cleaned, em); pos != -1 {
 				cleaned = strings.TrimSpace(cleaned[:pos])
 			}
 		}
+
+		// Dedent common leading spaces from draft blocks while preserving nested list indentation
+		cleaned = dedentCommonSpaces(cleaned)
 	}
 
-	// 2. Unindent lines that were nested in bullet points (e.g. 4 spaces)
-	lines := strings.Split(cleaned, "\n")
-	for i, l := range lines {
-		lines[i] = strings.TrimLeft(l, " \t")
+	// 2. Strip leading conversational preamble before ```markdown or # 🛡️ if present
+	if titleIdx := strings.Index(cleaned, "# 🛡️"); titleIdx > 0 && titleIdx < 300 {
+		prefix := strings.TrimSpace(cleaned[:titleIdx])
+		if !strings.Contains(prefix, "\n#") {
+			// Check if preamble opened an outer ```markdown / ```md / ``` fence
+			openedFence := false
+			for _, line := range strings.Split(prefix, "\n") {
+				t := strings.ToLower(strings.TrimSpace(line))
+				if t == "```" || t == "```markdown" || t == "```md" {
+					openedFence = true
+				}
+			}
+			cleaned = strings.TrimSpace(cleaned[titleIdx:])
+			if openedFence && strings.HasSuffix(cleaned, "```") {
+				if strings.Count(cleaned, "```")%2 == 1 {
+					cleaned = strings.TrimSpace(strings.TrimSuffix(cleaned, "```"))
+				}
+			}
+		}
 	}
-	cleaned = strings.Join(lines, "\n")
+
+	// 3. Unwrap outer ```markdown ... ``` or ``` ... ``` wrapper if the whole report was fenced
+	cleaned = unwrapMarkdownFence(cleaned)
+
 	cleaned = strings.TrimPrefix(cleaned, "Let's assemble the text.")
-
 	return strings.TrimSpace(cleaned)
+}
+
+func unwrapMarkdownFence(s string) string {
+	trimmed := strings.TrimSpace(s)
+	if !strings.HasPrefix(trimmed, "```") {
+		return trimmed
+	}
+	firstNL := strings.Index(trimmed, "\n")
+	if firstNL == -1 {
+		return trimmed
+	}
+	lang := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(trimmed[:firstNL], "```")))
+	if lang != "" && lang != "markdown" && lang != "md" {
+		return trimmed
+	}
+	body := trimmed[firstNL+1:]
+	if strings.HasSuffix(strings.TrimSpace(body), "```") {
+		lastFence := strings.LastIndex(body, "```")
+		if lastFence != -1 {
+			body = body[:lastFence]
+		}
+	}
+	return strings.TrimSpace(body)
+}
+
+func dedentCommonSpaces(s string) string {
+	lines := strings.Split(s, "\n")
+	minIndent := -1
+	for _, l := range lines {
+		if strings.TrimSpace(l) == "" {
+			continue
+		}
+		indent := 0
+		for indent < len(l) && (l[indent] == ' ' || l[indent] == '\t') {
+			indent++
+		}
+		if minIndent == -1 || indent < minIndent {
+			minIndent = indent
+		}
+	}
+	if minIndent <= 0 {
+		return s
+	}
+	for i, l := range lines {
+		if len(l) >= minIndent {
+			lines[i] = l[minIndent:]
+		} else {
+			lines[i] = strings.TrimLeft(l, " \t")
+		}
+	}
+	return strings.Join(lines, "\n")
 }
 
 // ExtractBestAIAnalysis selects the most complete and high-quality Russian analysis.
@@ -156,8 +235,8 @@ func isAbruptlyCut(s string) bool {
 		return false
 	}
 	lastChar := trimmed[len(trimmed)-1]
-	// If it doesn't end with standard punctuation, it's likely cut off
-	if lastChar != '.' && lastChar != '!' && lastChar != '?' && lastChar != ':' && lastChar != ')' && lastChar != '»' && lastChar != '`' {
+	// If it doesn't end with standard punctuation or Markdown terminator, it's likely cut off
+	if lastChar != '.' && lastChar != '!' && lastChar != '?' && lastChar != ':' && lastChar != ')' && lastChar != '»' && lastChar != '`' && lastChar != '*' && lastChar != '|' {
 		return true
 	}
 	return false
@@ -538,8 +617,16 @@ func BuildDeterministicExecutiveReport(m *IncidentManifest) string {
 	sb.WriteString(fmt.Sprintf("- **Ценность инцидента:** %s — компрометация данного узла создаст непосредственную угрозу сетевому периметру.\n", incidentValue))
 	sb.WriteString(fmt.Sprintf("- **Оценка угрозы:** %s\n\n", threatSummary))
 
+	sb.WriteString("## 📊 Сводка по хосту\n")
+	sb.WriteString("| Параметр | Значение |\n")
+	sb.WriteString("| :--- | :--- |\n")
+	sb.WriteString(fmt.Sprintf("| **Целевой узел** | `%s` |\n", m.TargetMetadata.IP))
+	sb.WriteString(fmt.Sprintf("| **Операционная система** | `%s` |\n", m.TargetMetadata.OSDetected))
+	sb.WriteString(fmt.Sprintf("| **Профиль сканирования** | `%s` |\n", m.TargetMetadata.ScanType))
+	sb.WriteString(fmt.Sprintf("| **Открытых портов** | `%d` |\n\n", len(m.OpenServices)))
+
 	// Executive Summary
-	sb.WriteString("## 💼 Экспертное резюме для руководства (Executive Summary)\n")
+	sb.WriteString("## 💼 Экспертное резюме для руководства\n")
 	if maxCVSS >= 7.0 {
 		sb.WriteString("В ходе аудита хоста выявлены критические дефекты безопасности высшего уровня приоритета. Имеющиеся уязвимости позволяют внешнему злоумышленнику обойти защитные барьеры без знания паролей. Последствия для бизнеса включают прямую угрозу кражи корпоративных данных, установку шифровальщиков-вымогателей и остановку бизнес-процессов. Требуется безотлагательное принятие защитных мер.\n\n")
 	} else if hasRemoteAccess {
@@ -565,11 +652,10 @@ func BuildDeterministicExecutiveReport(m *IncidentManifest) string {
 			}
 
 			sb.WriteString(fmt.Sprintf("### %s Порт %d/%s — %s (%s %s)\n", marker, s.Port, s.Protocol, s.Service, s.Product, s.Version))
-			var cveParts []string
+			sb.WriteString("- **Обнаруженные CVE:**\n")
 			for _, c := range s.ReportedCVEs {
-				cveParts = append(cveParts, fmt.Sprintf("%s (CVSS %.1f, %s)", c.ID, c.CVSS, c.Type))
+				sb.WriteString(fmt.Sprintf("  - **%s** (`CVSS %.1f`) — %s\n", c.ID, c.CVSS, c.Type))
 			}
-			sb.WriteString(fmt.Sprintf("- **Обнаруженные CVE:** %s\n", strings.Join(cveParts, "; ")))
 			if serviceMaxCVSS >= 7.0 {
 				sb.WriteString("- **Фактор риска:** Удаленное выполнение произвольного кода (RCE), перехват привилегий суперпользователя.\n")
 				sb.WriteString("- **Требуемое действие:** Немедленно изолировать порт правилом файрвола и установить обновления безопасности.\n\n")
@@ -591,21 +677,21 @@ func BuildDeterministicExecutiveReport(m *IncidentManifest) string {
 	}
 
 	// Attack Vector
-	sb.WriteString("## 🎯 Сценарий возможной атаки (Kill Chain)\n")
+	sb.WriteString("## 🎯 Сценарий возможной атаки\n")
 	if maxCVSS >= 7.0 {
 		sb.WriteString("1. **Внешняя разведка:** Сканирование периметра выявляет доступные службы и устаревшие версии библиотек.\n")
 		sb.WriteString("2. **Первоначальное проникновение:** Отправка эксплойта через уязвимый порт и получение непривилегированного шелла на сервере.\n")
 		sb.WriteString("3. **Эскалация привилегий и латеральное движение:** Повышение прав до root/SYSTEM, выгрузка паролей и попытка компрометации соседних узлов локальной сети.\n\n")
 	} else if hasRemoteAccess {
 		sb.WriteString("1. **Разведка портов:** Обнаружение открытых административных портов без ограничения по IP.\n")
-		sb.WriteString("2. **Атака перебором (Brute-force):** Автоматизированный перебор скомпрометированных словарей паролей.\n")
+		sb.WriteString("2. **Атака перебором:** Автоматизированный перебор скомпрометированных словарей паролей.\n")
 		sb.WriteString("3. **Несанкционированный вход:** Доступ к учетной записи и выполнение команд в системе.\n\n")
 	} else {
 		sb.WriteString("Прямых сценариев эксплуатации обнаруженных портов в автоматическом режиме не идентифицировано.\n\n")
 	}
 
 	// Priority Action Plan
-	sb.WriteString("## 🛠️ Первоочередные меры защиты (Action Plan)\n")
+	sb.WriteString("## 🛠️ Первоочередные меры защиты\n")
 	if maxCVSS >= 7.0 {
 		sb.WriteString("1. **Сетевая изоляция:** Закрыть публичный доступ к портам с критическими CVE на уровне граничного межсетевого экрана.\n")
 		sb.WriteString("2. **Экстренный патчинг:** Обновить скомпрометированное ПО до актуальных безопасных версий вендора.\n")

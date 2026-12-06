@@ -203,4 +203,41 @@ func TestBuildDeterministicExecutiveReport(t *testing.T) {
 	if !strings.Contains(execReport, "Экспертное резюме для руководства") {
 		t.Errorf("Expected executive summary, got: %s", execReport)
 	}
+	if !strings.Contains(execReport, "  - **CVE-2021-41773**") {
+		t.Errorf("Expected nested CVE bullet line, got: %s", execReport)
+	}
+}
+
+func TestCleanAIOutput_ThinkTagsAndMarkdownFence(t *testing.T) {
+	raw := `<think>
+Let me analyze this host in English first.
+</think>
+Конечно, вот ваш отчет:
+` + "```markdown\n" + `# 🛡️ Аналитический отчет безопасности хоста: 192.168.10.15
+
+## 🔍 Детальный анализ сетевого периметра и уязвимостей
+
+### 🔴 Порт 80/tcp — http (WordPress 5.0.3)
+- **Обнаруженные CVE:**
+  - **CVE-2019-8942** (` + "`CVSS 8.8`" + `) — удаленное выполнение кода.
+  - **CVE-2019-8943** (` + "`CVSS 5.0`" + `) — обход каталогов.
+` + "```"
+
+	cleaned := CleanAIOutput(raw)
+
+	if strings.Contains(cleaned, "<think>") || strings.Contains(cleaned, "analyze this host") {
+		t.Errorf("Expected <think> block to be removed, got:\n%s", cleaned)
+	}
+	if strings.Contains(cleaned, "Конечно, вот ваш отчет") {
+		t.Errorf("Expected conversational preamble to be removed, got:\n%s", cleaned)
+	}
+	if strings.HasPrefix(cleaned, "```") || strings.HasSuffix(cleaned, "```") {
+		t.Errorf("Expected outer markdown fence to be unwrapped, got:\n%s", cleaned)
+	}
+	if !strings.HasPrefix(cleaned, "# 🛡️ Аналитический отчет безопасности хоста: 192.168.10.15") {
+		t.Errorf("Expected clean Markdown H1 start, got:\n%s", cleaned)
+	}
+	if !strings.Contains(cleaned, "\n  - **CVE-2019-8942**") {
+		t.Errorf("Expected nested CVE indentation to be preserved, got:\n%s", cleaned)
+	}
 }

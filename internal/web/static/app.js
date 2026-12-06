@@ -25,12 +25,7 @@ function setupEventListeners() {
 
   // Start Scan
   document.getElementById("btn-start-scan").addEventListener("click", () => {
-    startScan(false);
-  });
-
-  // Demo Scan (from PDF scenario)
-  document.getElementById("btn-start-demo").addEventListener("click", () => {
-    startScan(true);
+    startScan();
   });
 
   // Settings Modal
@@ -135,12 +130,8 @@ function validateTargetLive(val) {
 }
 
 // Start Audit Task
-async function startScan(isDemo) {
-  let target = document.getElementById("target-input").value.trim();
-  if (isDemo) {
-    target = "192.168.10.15";
-    document.getElementById("target-input").value = target;
-  }
+async function startScan() {
+  const target = document.getElementById("target-input").value.trim();
 
   if (!target) {
     alert("Пожалуйста, укажите цель сканирования!");
@@ -152,7 +143,7 @@ async function startScan(isDemo) {
   const payload = {
     target: target,
     profile_id: selectedProfile,
-    is_demo: isDemo,
+    is_demo: false,
     no_llm: isExpress,
   };
 
@@ -311,10 +302,13 @@ function renderServicesTable(services) {
   services.forEach((s) => {
     let cveBadges = "";
     if (s.reported_cves && s.reported_cves.length > 0) {
-      s.reported_cves.forEach((c) => {
-        const cls = c.cvss >= 7.5 ? "critical" : "high";
-        cveBadges += `<span class="cve-badge ${cls}" title="${c.type}">${c.id} (CVSS ${c.cvss})</span>`;
-      });
+      const items = s.reported_cves
+        .map((c) => {
+          const cls = c.cvss >= 7.5 ? "critical" : "high";
+          return `<span class="cve-badge ${cls}" title="${escapeHtml(c.type || "")}">${escapeHtml(c.id)} (CVSS ${c.cvss})</span>`;
+        })
+        .join("");
+      cveBadges = `<div class="cve-badge-list">${items}</div>`;
     } else {
       cveBadges = `<span style="color:var(--text-dim); font-size:0.75rem;">Уязвимостей не выявлено</span>`;
     }
@@ -331,18 +325,68 @@ function renderServicesTable(services) {
   });
 }
 
-// Smart AI report renderer that parses structured markdown, extracts severity & incident value,
-// and colorizes headings into sleek incident cards.
+function escapeHtml(text) {
+  return String(text)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function formatReportInline(text) {
+  const codeSpans = [];
+  let out = escapeHtml(text);
+
+  // Protect inline code spans first so CVE/CVSS regexes don't mangle backticked text unnecessarily,
+  // except CVSS pills inside backticks like `CVSS 9.8` which we render cleanly as pills!
+  out = out.replace(/`([^`]+)`/g, (_, inner) => {
+    const trimmed = inner.trim();
+    if (/^CVSS\s*:?\s*\d+(?:\.\d+)?$/i.test(trimmed)) {
+      const idx = codeSpans.length;
+      codeSpans.push(`<span class="cvss-pill">${trimmed}</span>`);
+      return `\u0000CODE${idx}\u0000`;
+    }
+    const idx = codeSpans.length;
+    codeSpans.push(`<code>${inner}</code>`);
+    return `\u0000CODE${idx}\u0000`;
+  });
+
+  // Bold & Italic
+  out = out.replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>");
+  out = out.replace(/(^|[^*])\*([^*]+)\*/g, "$1<em>$2</em>");
+
+  // Inline CVE & CVSS Pills
+  out = out.replace(/\b(CVE-\d{4}-\d+)\b/g, '<span class="cve-pill">$1</span>');
+  out = out.replace(/\b(CVSS\s*(?:Рейтинг\s*)?:?\s*\d+(?:\.\d+)?)\b/gi, '<span class="cvss-pill">$1</span>');
+
+  // Restore protected code spans
+  out = out.replace(/\u0000CODE(\d+)\u0000/g, (_, idx) => codeSpans[Number(idx)]);
+  return out;
+}
+
+function detectOverallSeverity(md) {
+  const lines = md.split(/\r?\n/);
+  const severityLine = lines.find((l) => /^##\s*(?:🚨|Уровень критичности|Ценность инцидента)/i.test(l.trim())) || "";
+  const source = severityLine || md;
+
+  if (source.includes("🔴") || /КРИТИЧЕСК/i.test(source)) return "critical";
+  if (source.includes("🟡") || /СРЕДН|ВЫСОК/i.test(source)) return "warning";
+  if (source.includes("🟢") || /НИЗК|Штатное/i.test(source)) return "safe";
+
+  if (md.includes("🔴") || /КРИТИЧЕСК/i.test(md)) return "critical";
+  if (md.includes("🟡") || /СРЕДН|ВЫСОК/i.test(md)) return "warning";
+  if (md.includes("🟢") || /НИЗК|Штатное/i.test(md)) return "safe";
+  return "";
+}
+
+// Smart AI report renderer that parses structured markdown line-by-line,
+// ensures service cards never nest or overlap, and formats CVE items cleanly.
 function renderAIReport(md) {
   if (!md) return "<em>Отчет формируется...</em>";
 
-  // Check overall threat level from text
-  const isCritical = md.includes("🔴") || md.includes("КРИТИЧЕСКИЙ") || md.includes("Критический");
-  const isWarning = !isCritical && (md.includes("🟡") || md.includes("СРЕДНИЙ") || md.includes("Средний") || md.includes("ВЫСОКИЙ") || md.includes("Высокий"));
-  const isSafe = !isCritical && !isWarning && (md.includes("🟢") || md.includes("НИЗКИЙ") || md.includes("Низкий") || md.includes("Штатное"));
-
+  const severity = detectOverallSeverity(md);
   let bannerHtml = "";
-  if (isCritical) {
+  if (severity === "critical") {
     bannerHtml = `
       <div class="incident-banner critical">
         <div class="banner-left">
@@ -355,7 +399,7 @@ function renderAIReport(md) {
         <div class="banner-badge red">НЕМЕДЛЕННАЯ РЕАКЦИЯ</div>
       </div>
     `;
-  } else if (isWarning) {
+  } else if (severity === "warning") {
     bannerHtml = `
       <div class="incident-banner warning">
         <div class="banner-left">
@@ -368,7 +412,7 @@ function renderAIReport(md) {
         <div class="banner-badge yellow">ТРЕБУЕТ ВНИМАНИЯ</div>
       </div>
     `;
-  } else if (isSafe) {
+  } else if (severity === "safe") {
     bannerHtml = `
       <div class="incident-banner safe">
         <div class="banner-left">
@@ -383,64 +427,236 @@ function renderAIReport(md) {
     `;
   }
 
-  // Escape HTML tags
-  let html = md
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
+  const lines = md.replace(/\r\n/g, "\n").split("\n");
+  const out = [];
 
-  // Code blocks
-  html = html.replace(/```([\s\S]*?)```/g, "<pre><code>$1</code></pre>");
+  let inSectionCard = false;
+  let inServiceCard = false;
+  let inUl = false;
+  let inCodeBlock = false;
+  let codeBuffer = [];
+  let tableBuffer = [];
 
-  // Transform Service H3 into styled incident cards
-  // e.g. ### 🔴 Порт 80/tcp — Apache
-  html = html.replace(/^###\s*(?:\[?(🔴|⛔)\]?)\s*(.*$)/gim, '<div class="service-incident-card threat-critical"><div class="service-card-title">🔴 $2</div>');
-  html = html.replace(/^###\s*(?:\[?(🟡|⚠️)\]?)\s*(.*$)/gim, '<div class="service-incident-card threat-warning"><div class="service-card-title">🟡 $2</div>');
-  html = html.replace(/^###\s*(?:\[?(🟢|✅)\]?)\s*(.*$)/gim, '<div class="service-incident-card threat-safe"><div class="service-card-title">🟢 $2</div>');
-  html = html.replace(/^###\s*(.*$)/gim, '<div class="service-incident-card threat-safe"><div class="service-card-title">$1</div>');
+  const closeUl = () => {
+    if (inUl) {
+      out.push("</ul>");
+      inUl = false;
+    }
+  };
 
-  // H2 Section cards
-  html = html.replace(/^##\s*(?:💼|Экспертное|Резюме).*(.*$)/gim, '</div><div class="ai-section-card exec-summary"><h2 style="color:#38bdf8; font-size:1.15rem; margin-bottom:0.75rem;">💼 Резюме для руководства</h2>');
-  html = html.replace(/^##\s*(?:🎯|Сценарий|Kill).*(.*$)/gim, '</div><div class="ai-section-card attack-chain"><h2 style="color:#f59e0b; font-size:1.15rem; margin-bottom:0.75rem;">🎯 Сценарий возможной атаки</h2>');
-  html = html.replace(/^##\s*(?:🛠️|Первоочередные|Action).*(.*$)/gim, '</div><div class="ai-section-card action-plan"><h2 style="color:#10b981; font-size:1.15rem; margin-bottom:0.75rem;">🛠️ Первоочередные меры защиты (Action Plan)</h2>');
-  html = html.replace(/^##\s*(?:🔍|Детальный|Анализ).*(.*$)/gim, '</div><div style="margin:1.5rem 0 0.75rem 0;"><h2 style="color:#fff; font-size:1.2rem; border-bottom:1px solid var(--border-color); padding-bottom:0.4rem;">🔍 Анализ сетевого периметра и служб</h2>');
-  html = html.replace(/^##\s*(?:🚨|Уровень|Ценность).*(.*$)/gim, '</div><div style="margin:1rem 0 0.5rem 0;"><h2 style="color:#f1f5f9; font-size:1.1rem;">🚨 $1</h2>');
-  html = html.replace(/^##\s*(.*$)/gim, '</div><h2 style="color:#fff; margin-top:1.5rem; font-size:1.2rem; border-bottom:1px solid var(--border-color); padding-bottom:0.4rem;">$1</h2>');
+  const closeServiceCard = () => {
+    closeUl();
+    if (inServiceCard) {
+      out.push("</div>");
+      inServiceCard = false;
+    }
+  };
 
-  // Main title #
-  html = html.replace(/^#\s*(.*$)/gim, '<h1 style="color:#fff; font-size:1.4rem; border-bottom:2px solid var(--accent-blue); padding-bottom:0.5rem; margin-bottom:1.25rem;">$1</h1>');
+  const closeSectionCard = () => {
+    closeServiceCard();
+    if (inSectionCard) {
+      out.push("</div>");
+      inSectionCard = false;
+    }
+  };
 
-  // Numbered action items inside Action plan
-  html = html.replace(/^(\d+)\.\s*\*\*(.*?)\*\*:?\s*(.*$)/gim, '<div class="action-step"><span class="action-step-num">$1</span><div><strong>$2</strong>: $3</div></div>');
-  html = html.replace(/^(\d+)\.\s*(.*$)/gim, '<div class="action-step"><span class="action-step-num">$1</span><div>$2</div></div>');
+  const flushTable = () => {
+    if (!tableBuffer.length) return;
+    if (tableBuffer.length >= 2 && /^\|[\s:|-]+\|$/.test(tableBuffer[1].trim())) {
+      const parseCells = (row) =>
+        row
+          .trim()
+          .replace(/^\|/, "")
+          .replace(/\|$/, "")
+          .split("|")
+          .map((c) => c.trim());
+      const headers = parseCells(tableBuffer[0]);
+      const bodyRows = tableBuffer.slice(2);
+      const ths = headers.map((h) => `<th>${formatReportInline(h)}</th>`).join("");
+      const trs = bodyRows
+        .map((r) => {
+          const tds = parseCells(r).map((c) => `<td>${formatReportInline(c)}</td>`).join("");
+          return `<tr>${tds}</tr>`;
+        })
+        .join("");
+      out.push(`<div class="report-table-wrap"><table class="report-table"><thead><tr>${ths}</tr></thead><tbody>${trs}</tbody></table></div>`);
+    } else {
+      tableBuffer.forEach((r) => out.push(`<p>${formatReportInline(r)}</p>`));
+    }
+    tableBuffer = [];
+  };
 
-  // Inline CVE Pills
-  html = html.replace(/\b(CVE-\d{4}-\d+)\b/g, '<span class="cve-pill">$1</span>');
+  for (let i = 0; i < lines.length; i++) {
+    const rawLine = lines[i];
+    const trimmed = rawLine.trim();
 
-  // Inline CVSS Pills
-  html = html.replace(/\b(CVSS\s*(?:Рейтинг\s*)?:?\s*\d+(?:\.\d+)?)\b/gi, '<span class="cvss-pill">$1</span>');
+    // Fenced code blocks
+    if (trimmed.startsWith("```")) {
+      flushTable();
+      closeUl();
+      if (!inCodeBlock) {
+        inCodeBlock = true;
+        codeBuffer = [];
+      } else {
+        out.push(`<pre><code>${escapeHtml(codeBuffer.join("\n"))}</code></pre>`);
+        inCodeBlock = false;
+        codeBuffer = [];
+      }
+      continue;
+    }
+    if (inCodeBlock) {
+      codeBuffer.push(rawLine);
+      continue;
+    }
 
-  // Bold & Italic & Code
-  html = html.replace(/\*\*(.*?)\*\*/g, "<strong>$1</strong>");
-  html = html.replace(/\*(.*?)\*/g, "<em>$1</em>");
-  html = html.replace(/`([^`]+)`/g, "<code>$1</code>");
+    // Markdown tables
+    if (trimmed.startsWith("|") && trimmed.endsWith("|")) {
+      closeUl();
+      tableBuffer.push(trimmed);
+      continue;
+    } else if (tableBuffer.length > 0) {
+      flushTable();
+    }
 
-  // Bullet items
-  html = html.replace(/^\-\s*(.*$)/gim, "<li style='margin:0.25rem 0; margin-left:1.2rem;'>$1</li>");
+    // Blank line
+    if (!trimmed) {
+      closeUl();
+      continue;
+    }
 
-  // Blockquotes
-  html = html.replace(/^\>\s*(.*$)/gim, "<blockquote>$1</blockquote>");
+    // Horizontal rule
+    if (/^(-{3,}|\*{3,})$/.test(trimmed)) {
+      closeUl();
+      out.push('<hr class="report-divider" />');
+      continue;
+    }
 
-  // Clean orphan div tags
-  if (html.startsWith("</div>")) {
-    html = html.substring(6);
+    // H1
+    if (/^#\s+/.test(trimmed)) {
+      closeSectionCard();
+      const title = trimmed.replace(/^#\s+/, "");
+      out.push(`<h1 class="report-h1">${formatReportInline(title)}</h1>`);
+      continue;
+    }
+
+    // H2
+    if (/^##\s+/.test(trimmed)) {
+      closeSectionCard();
+      const title = trimmed.replace(/^##\s+/, "");
+
+      if (/^(?:💼|Экспертное|Резюме)/i.test(title)) {
+        out.push(`<div class="ai-section-card exec-summary"><h2 class="report-section-title blue">${formatReportInline(title)}</h2>`);
+        inSectionCard = true;
+      } else if (/^(?:🎯|Сценарий)/i.test(title)) {
+        out.push(`<div class="ai-section-card attack-chain"><h2 class="report-section-title yellow">${formatReportInline(title)}</h2>`);
+        inSectionCard = true;
+      } else if (/^(?:🛠️|Первоочередные|Меры)/i.test(title)) {
+        out.push(`<div class="ai-section-card action-plan"><h2 class="report-section-title green">${formatReportInline(title)}</h2>`);
+        inSectionCard = true;
+      } else if (/^(?:🔍|Детальный|Анализ)/i.test(title)) {
+        out.push(`<h2 class="report-h2">${formatReportInline(title)}</h2>`);
+      } else if (/^(?:🚨|Уровень|Ценность)/i.test(title)) {
+        out.push(`<h2 class="report-h2 severity-h2">${formatReportInline(title)}</h2>`);
+      } else {
+        out.push(`<h2 class="report-h2">${formatReportInline(title)}</h2>`);
+      }
+      continue;
+    }
+
+    // H3 (Service Incident Cards) — strictly match ### without matching ####
+    if (/^###(?!#)\s*/.test(trimmed)) {
+      closeServiceCard();
+      let title = trimmed.replace(/^###\s*/, "");
+      let cardClass = "threat-safe";
+
+      const markerMatch = title.match(/^\[?(🔴|⛔|🟡|⚠️|🟢|✅)\]?\s*(.*)$/);
+      if (markerMatch) {
+        const icon = markerMatch[1];
+        const rest = markerMatch[2];
+        if (icon === "🔴" || icon === "⛔") {
+          cardClass = "threat-critical";
+          title = `🔴 ${rest}`;
+        } else if (icon === "🟡" || icon === "⚠️") {
+          cardClass = "threat-warning";
+          title = `🟡 ${rest}`;
+        } else {
+          cardClass = "threat-safe";
+          title = `🟢 ${rest}`;
+        }
+      }
+
+      out.push(`<div class="service-incident-card ${cardClass}"><div class="service-card-title">${formatReportInline(title)}</div>`);
+      inServiceCard = true;
+      continue;
+    }
+
+    // H4
+    if (/^####\s+/.test(trimmed)) {
+      closeUl();
+      const title = trimmed.replace(/^####\s+/, "");
+      out.push(`<h4 class="report-h4">${formatReportInline(title)}</h4>`);
+      continue;
+    }
+
+    // Blockquote
+    if (/^>\s?/.test(trimmed)) {
+      closeUl();
+      const quoteText = trimmed.replace(/^>\s?/, "");
+      out.push(`<blockquote>${formatReportInline(quoteText)}</blockquote>`);
+      continue;
+    }
+
+    // Numbered Action Steps
+    const numBoldMatch = trimmed.match(/^(\d+)\.\s*\*\*(.*?)\*\*:?\s*(.*)$/);
+    if (numBoldMatch) {
+      closeUl();
+      const [, num, label, rest] = numBoldMatch;
+      const sep = rest ? ": " : "";
+      out.push(`<div class="action-step"><span class="action-step-num">${num}</span><div><strong>${formatReportInline(label)}</strong>${sep}${formatReportInline(rest)}</div></div>`);
+      continue;
+    }
+    const numMatch = trimmed.match(/^(\d+)\.\s+(.*)$/);
+    if (numMatch) {
+      closeUl();
+      const [, num, rest] = numMatch;
+      out.push(`<div class="action-step"><span class="action-step-num">${num}</span><div>${formatReportInline(rest)}</div></div>`);
+      continue;
+    }
+
+    // Bullet list items (- or *)
+    const bulletMatch = rawLine.match(/^(\s*)[-*]\s+(.*)$/);
+    if (bulletMatch) {
+      const indent = bulletMatch[1].length;
+      const itemText = bulletMatch[2].trim();
+      const isNestedCve =
+        /^(?:\*\*)?CVE-\d{4}-\d+/i.test(itemText) ||
+        (indent >= 2 && /\bCVE-\d{4}-\d+\b/i.test(itemText));
+
+      if (!inUl) {
+        out.push('<ul class="report-ul">');
+        inUl = true;
+      }
+      if (isNestedCve) {
+        out.push(`<li class="cve-list-item">${formatReportInline(itemText)}</li>`);
+      } else {
+        out.push(`<li class="report-li">${formatReportInline(itemText)}</li>`);
+      }
+      continue;
+    }
+
+    // Regular paragraph
+    closeUl();
+    out.push(`<p class="report-p">${formatReportInline(trimmed)}</p>`);
   }
-  html += "</div>";
 
-  // Line breaks
-  html = html.replace(/\n\n/g, "<br/>");
+  // Close any open code block / table / lists / cards
+  if (inCodeBlock && codeBuffer.length) {
+    out.push(`<pre><code>${escapeHtml(codeBuffer.join("\n"))}</code></pre>`);
+  }
+  flushTable();
+  closeSectionCard();
 
-  return bannerHtml + html;
+  return bannerHtml + out.join("\n");
 }
 
 // Simple fast markdown parser to render headings, bold, bullet lists, badges
@@ -648,7 +864,7 @@ async function saveSettings() {
       endpoint: document.getElementById("cfg-endpoint").value.trim(),
       model: document.getElementById("cfg-model").value.trim(),
       temperature: parseFloat(document.getElementById("cfg-temp").value) || 0.2,
-      max_tokens: 2500,
+      max_tokens: 4096,
       api_key: document.getElementById("cfg-key").value.trim(),
     },
   };
