@@ -1,0 +1,110 @@
+{
+  "elapsed_sec": 45.01,
+  "total_source_records": 99397,
+  "kept_records": 24717,
+  "unique_cves": 24682,
+  "bdu_mini_json_gz_kb": 3107.4,
+  "bdu_mini_db_kb": 40080.0,
+  "top_25_products": [
+    [
+      "MySQL Server",
+      600
+    ],
+    [
+      "Gitlab",
+      405
+    ],
+    [
+      "ROSA Virtualization",
+      369
+    ],
+    [
+      "ROSA Virtualization 3.0",
+      348
+    ],
+    [
+      "PHP",
+      323
+    ],
+    [
+      "Windows Server 2012 R2",
+      279
+    ],
+    [
+      "Windows Server 2012",
+      273
+    ],
+    [
+      "MySQL",
+      258
+    ],
+    [
+      "Cisco IOS XE",
+      257
+    ],
+    [
+      "WebLogic Server",
+      229
+    ],
+    [
+      "Linux",
+      219
+    ],
+    [
+      "Cisco IOS",
+      208
+    ],
+    [
+      "Firepower Threat Defense",
+      205
+    ],
+    [
+      "FreeRDP",
+      204
+    ],
+    [
+      "Windows Server 2008 R2 Service Pack 1",
+      203
+    ],
+    [
+      "Windows Server 2008 Service Pack 2",
+      192
+    ],
+    [
+      "JunOS",
+      183
+    ],
+    [
+      "Adaptive Security Appliance",
+      177
+    ],
+    [
+      "SUSE Manager Proxy",
+      174
+    ],
+    [
+      "Moodle",
+      167
+    ],
+    [
+      "OpenSSL",
+      160
+    ],
+    [
+      "SUSE Manager Server",
+      160
+    ],
+    [
+      "Cisco Identity Services Engine",
+      159
+    ],
+    [
+      "HTTP Server",
+      155
+    ],
+    [
+      "Windows 10",
+      149
+    ]
+  ]
+}

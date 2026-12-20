@@ -30,6 +30,7 @@ type AuditTask struct {
 	Logs        []string                     `json:"logs"`
 	RawXML      string                       `json:"raw_xml,omitempty"`
 	Manifest    *normalizer.IncidentManifest `json:"manifest,omitempty"`
+	LLMDataset  *normalizer.LLMDataset       `json:"llm_dataset,omitempty"`
 	LLMReport   string                       `json:"llm_report,omitempty"`
 	TechReport  string                       `json:"tech_report,omitempty"`
 	AIResponse  string                       `json:"ai_response,omitempty"`

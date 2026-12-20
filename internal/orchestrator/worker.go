@@ -11,6 +11,7 @@ import (
 	"host-security-auditor/internal/llm"
 	"host-security-auditor/internal/normalizer"
 	"host-security-auditor/internal/scanner"
+	"host-security-auditor/internal/threatintel"
 )
 
 // Orchestrator coordinates the pipeline from scanning to LLM synthesis
@@ -20,16 +21,23 @@ type Orchestrator struct {
 	LLMClient   *llm.Client
 	NmapRunner  scanner.Runner
 	MockRunner  scanner.Runner
+	ThreatIntel threatintel.Provider
 }
 
 // NewOrchestrator creates a new Orchestrator instance
 func NewOrchestrator(cfg *config.Config, llmClient *llm.Client) *Orchestrator {
+	tiStore, err := threatintel.NewEmbeddedStore()
+	if err != nil {
+		// Non-fatal fallback: continue with empty/nil TI if embedded store failed
+		tiStore = nil
+	}
 	return &Orchestrator{
-		Store:      NewTaskStore(),
-		Cfg:        cfg,
-		LLMClient:  llmClient,
-		NmapRunner: scanner.NewNmapRunner(cfg.GetNmapPath()),
-		MockRunner: scanner.NewMockRunner(),
+		Store:       NewTaskStore(),
+		Cfg:         cfg,
+		LLMClient:   llmClient,
+		NmapRunner:  scanner.NewNmapRunner(cfg.GetNmapPath()),
+		MockRunner:  scanner.NewMockRunner(),
+		ThreatIntel: tiStore,
 	}
 }
 
@@ -125,12 +133,21 @@ func (o *Orchestrator) runPipeline(task *AuditTask) {
 		manifest.TargetMetadata.IP = task.Target
 	}
 
+	if o.ThreatIntel != nil {
+		if tiStats, tiErr := o.ThreatIntel.EnrichManifest(manifest); tiErr == nil {
+			log(fmt.Sprintf("[THREAT INTEL] База БДУ ФСТЭК (%d записей): обогащено CVE=%d, найдено по версии ПО=%d",
+				tiStats.RecordsLoaded, tiStats.CVEsEnriched, tiStats.VersionMatched))
+		}
+	}
+
 	task.Manifest = manifest
+	llmDataset := normalizer.BuildLLMDataset(manifest)
+	task.LLMDataset = &llmDataset
 	totalCVEs := 0
 	for _, s := range manifest.OpenServices {
 		totalCVEs += len(s.ReportedCVEs)
 	}
-	log(fmt.Sprintf("[НОРМАЛИЗАТОР] Успешно сформирован манифест: %d открытых сервисов, %d подтвержденных CVE", len(manifest.OpenServices), totalCVEs))
+	log(fmt.Sprintf("[НОРМАЛИЗАТОР] Успешно сформирован манифест и LLM-датасет: %d открытых сервисов, %d подтвержденных CVE (уровень: %s)", len(manifest.OpenServices), totalCVEs, llmDataset.Host.OverallRisk))
 	o.Store.UpdateStatus(task.ID, StatusAnalyzingLLM, 70)
 
 	// Generate factual technical verification report (сверка)
@@ -145,7 +162,7 @@ func (o *Orchestrator) runPipeline(task *AuditTask) {
 	} else {
 		o.Store.UpdateStatus(task.ID, StatusAnalyzingLLM, 70)
 		log(fmt.Sprintf("==> ЭТАП 3/3: Передача данных в локальную LLM (%s via %s)...", o.Cfg.LLM.Model, o.Cfg.LLM.Provider))
-		log("[LLM] Применение строгого системного промпта SOC аналитика...")
+		log("[LLM] Применение строгого системного промпта SOC аналитика (4 раздела, русский Markdown)...")
 
 		// Update LLM config before call in case user edited settings
 		o.LLMClient.UpdateConfig(o.Cfg.GetLLM())
@@ -156,13 +173,18 @@ func (o *Orchestrator) runPipeline(task *AuditTask) {
 			aiSummary = normalizer.BuildDeterministicExecutiveReport(manifest)
 			rawAI = fmt.Sprintf("Ошибка вызова LLM: %v", err)
 		} else {
-			aiSummary = aiResult.Analysis
+			aiSummary = strings.TrimSpace(aiResult.Analysis)
 			rawAI = aiResult.RawResponse
 			if rawAI == "" {
 				rawAI = aiResult.Analysis
 			}
 			reasoning = aiResult.Reasoning
-			log("[LLM] Экспертное аналитическое заключение от локальной нейросети успешно получено!")
+			if aiSummary == "" {
+				log("[ВНИМАНИЕ] Модель не вернула итоговый Markdown-отчет (возможно, исчерпан лимит токенов на рассуждения). Применен резервный отчет по датасету; сырой вывод сохранен во вкладке отладки.")
+				aiSummary = normalizer.BuildDeterministicExecutiveReport(manifest)
+			} else {
+				log("[LLM] Экспертное аналитическое заключение от локальной нейросети успешно получено!")
+			}
 		}
 	}
 

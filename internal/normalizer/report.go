@@ -11,11 +11,160 @@ var (
 	// Regex to strip thinking process artifacts if they leak
 	thinkingBlockRegex = regexp.MustCompile(`(?s)Thinking Process:.*?(?:Let's assemble the text\.?|Ready to generate\.?|\n\n###|\n\n\*\*)`)
 	thinkTagRegex      = regexp.MustCompile(`(?is)<think>.*?</think>`)
+	h1LineRegex        = regexp.MustCompile(`(?m)^#\s+.*$`)
+	h2LineRegex        = regexp.MustCompile(`(?m)^##\s+\S.*$`)
+	doubleColonBoldRe  = regexp.MustCompile(`\*\*([^*]+?):\*\*:\s*`)
+	doubleColonInRe    = regexp.MustCompile(`\*\*([^*]+?)::\*\*`)
+	multiBlankLinesRe  = regexp.MustCompile(`\n{3,}`)
 )
+
+// LooksLikeReasoningMonologue detects leaked chain-of-thought (English or Russian)
+// so internal reasoning is never mistakenly rendered as a final security report.
+func LooksLikeReasoningMonologue(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return false
+	}
+	lower := strings.ToLower(trimmed)
+
+	strongCoTMarkers := []string{
+		"thinking process:",
+		"сначала проанализирую",
+		"давайте проанализируем входные данные",
+		"подождите, правило",
+		"нужно краткое описание на русском",
+		"analyze the request:",
+		"self-correction on",
+		"let's assemble the text",
+	}
+	for _, m := range strongCoTMarkers {
+		if strings.Contains(lower, m) {
+			return true
+		}
+	}
+
+	// Planning outline without actual Markdown H2 sections (e.g. "Структура отчета:" + "План:")
+	if CountMarkdownH2(trimmed) < 2 {
+		planningHits := 0
+		for _, m := range []string{"структура отчета:", "правила:", "план:", "оценка критичности:", "целевой узел:"} {
+			if strings.Contains(lower, m) {
+				planningHits++
+			}
+		}
+		if planningHits >= 2 {
+			return true
+		}
+	}
+
+	return false
+}
+
+// CountMarkdownH2 counts real line-initial Markdown H2 headings (`## Title`) outside code fences.
+func CountMarkdownH2(s string) int {
+	count := 0
+	inCode := false
+	for _, line := range strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n") {
+		t := strings.TrimSpace(line)
+		if strings.HasPrefix(t, "```") {
+			inCode = !inCode
+			continue
+		}
+		if inCode {
+			continue
+		}
+		if strings.HasPrefix(t, "## ") && len(strings.TrimSpace(strings.TrimPrefix(t, "## "))) > 0 {
+			count++
+		}
+	}
+	return count
+}
+
+// NormalizeReportMarkdown polishes Markdown spacing, headings, and punctuation
+// so both downloaded `.md` files and rendered HTML are clean and consistent.
+func NormalizeReportMarkdown(md string) string {
+	s := strings.ReplaceAll(strings.TrimSpace(md), "\r\n", "\n")
+	if s == "" {
+		return ""
+	}
+
+	// Fix double colons like "**Порт 21:** : текст" or "**Порт 21::**"
+	s = doubleColonBoldRe.ReplaceAllString(s, "**$1:** ")
+	s = doubleColonInRe.ReplaceAllString(s, "**$1:**")
+
+	lines := strings.Split(s, "\n")
+	var out []string
+	inCode := false
+
+	knownH2Titles := []string{
+		"резюме и уровень риска",
+		"обнаруженные проблемы",
+		"сценарий атаки",
+		"план устранения",
+		"экспертное резюме",
+		"первоочередные меры",
+	}
+
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "```") {
+			inCode = !inCode
+			out = append(out, line)
+			continue
+		}
+		if inCode {
+			out = append(out, line)
+			continue
+		}
+
+		// Promote standalone bold section headings (e.g. "**Резюме и уровень риска**") emitted by small 4B models
+		if strings.HasPrefix(trimmed, "**") && strings.HasSuffix(trimmed, "**") && len(trimmed) > 4 {
+			inner := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(trimmed, "**"), "**"))
+			innerClean := strings.TrimSuffix(strings.ToLower(inner), ":")
+			for _, kt := range knownH2Titles {
+				if innerClean == kt || strings.HasPrefix(innerClean, kt) {
+					line = "## " + strings.TrimSuffix(inner, ":")
+					trimmed = line
+					break
+				}
+			}
+		}
+
+		// Ensure a blank line before ## or ### headings (unless it's the first line or already blank)
+		if (strings.HasPrefix(trimmed, "## ") || strings.HasPrefix(trimmed, "### ")) &&
+			i > 0 && len(out) > 0 && strings.TrimSpace(out[len(out)-1]) != "" {
+			out = append(out, "")
+		}
+
+		out = append(out, strings.TrimRight(line, " \t"))
+	}
+
+	s = strings.Join(out, "\n")
+	s = multiBlankLinesRe.ReplaceAllString(s, "\n\n")
+	return strings.TrimSpace(s)
+}
+
+// findLineInitialReportStart locates the start of a real Markdown report (`# ...` or `## ...` at line start).
+func findLineInitialReportStart(s string) int {
+	lines := strings.Split(s, "\n")
+	offset := 0
+	for _, line := range lines {
+		t := strings.TrimSpace(line)
+		if strings.HasPrefix(t, "# Отчет") ||
+			strings.HasPrefix(t, "# 🛡️") ||
+			strings.HasPrefix(t, "# Аналитический") ||
+			strings.HasPrefix(t, "## Резюме") ||
+			strings.HasPrefix(t, "## 🚨") ||
+			strings.HasPrefix(t, "## 💼") {
+			return offset
+		}
+		offset += len(line) + 1
+	}
+	return -1
+}
 
 // CleanAIOutput extracts clean Russian Markdown text and strips reasoning boilerplate
 func CleanAIOutput(raw string) string {
-	cleaned := strings.TrimSpace(raw)
+	cleaned := strings.ReplaceAll(strings.TrimSpace(raw), "\r\n", "\n")
 	if cleaned == "" {
 		return ""
 	}
@@ -23,74 +172,51 @@ func CleanAIOutput(raw string) string {
 	// 0. Strip <think>...</think> blocks if leaked by reasoning models (Qwen3, DeepSeek-R1)
 	cleaned = strings.TrimSpace(thinkTagRegex.ReplaceAllString(cleaned, ""))
 	if openIdx := strings.Index(strings.ToLower(cleaned), "<think>"); openIdx != -1 {
-		// Unclosed <think> tag: keep only what follows </think> or precedes <think>
 		cleaned = strings.TrimSpace(cleaned[:openIdx])
 	}
 
-	// 1. If contains Thinking Process or internal monologue, extract Russian draft
-	hasThinkingProcess := strings.Contains(cleaned, "Thinking Process:") || strings.Contains(cleaned, "Thinking Process")
+	// 1. If contains English or Russian internal monologue, extract only the real report section
+	hasThinkingProcess := strings.Contains(cleaned, "Thinking Process:") ||
+		strings.Contains(cleaned, "Thinking Process") ||
+		LooksLikeReasoningMonologue(cleaned)
+
 	if hasThinkingProcess {
 		// Prefer the final revised draft if present
 		draftMarkers := []string{"*Revised Draft:*", "Revised Draft:", "*Draft:*", "Draft:"}
+		foundDraft := false
 		for _, dm := range draftMarkers {
 			if pos := strings.LastIndex(cleaned, dm); pos != -1 {
 				cleaned = strings.TrimSpace(cleaned[pos+len(dm):])
+				foundDraft = true
 				break
 			}
 		}
 
-		// Otherwise look for Russian section headers
-		russianMarkers := []string{
-			"# 🛡️",
-			"# Аналитический",
-			"# Отчет",
-			"## 🚨",
-			"## 🔴",
-			"## 🟡",
-			"## 🟢",
-			"## Уровень критичности",
-			"## Ценность инцидента",
-			"## 💼",
-			"## Экспертное",
-			"## 🔍",
-			"## 🎯",
-			"## 🛠️",
-			"### 🔴",
-			"### 🟡",
-			"### 🟢",
-			"**Оценка угрозы",
-			"Оценка угрозы",
-			"### 💼",
-			"### Бизнес",
-			"### Экспертное",
-			"**Executive Summary",
-			"Executive Summary",
-			"Общий уровень риска",
-			"Отчет по результатам",
-			"На хосте",
-			"В ходе аудита",
-			"**Сценарий атаки",
-		}
-
-		firstIdx := -1
-		for _, m := range russianMarkers {
-			if pos := strings.Index(cleaned, m); pos != -1 {
-				if firstIdx == -1 || pos < firstIdx {
-					firstIdx = pos
+		if !foundDraft {
+			// Prefer a real line-initial Markdown H1/H2 report start
+			if startPos := findLineInitialReportStart(cleaned); startPos != -1 {
+				cleaned = strings.TrimSpace(cleaned[startPos:])
+			} else {
+				// Legacy fallback for prose-only English Thinking Process drafts
+				legacyMarkers := []string{
+					"**Оценка угрозы",
+					"### 💼",
+					"### Экспертное",
+					"**Сценарий атаки",
 				}
-			}
-		}
-
-		if firstIdx != -1 {
-			cleaned = strings.TrimSpace(cleaned[firstIdx:])
-		} else {
-			// Find first line that is predominantly Cyrillic
-			lines := strings.Split(cleaned, "\n")
-			for i, line := range lines {
-				trimmedLine := strings.TrimSpace(line)
-				if containsCyrillic(trimmedLine) && !strings.Contains(trimmedLine, "Drafting") && !strings.Contains(trimmedLine, "Constraint") && !strings.Contains(trimmedLine, "Language:") {
-					cleaned = strings.TrimSpace(strings.Join(lines[i:], "\n"))
-					break
+				firstIdx := -1
+				for _, m := range legacyMarkers {
+					if pos := strings.Index(cleaned, m); pos != -1 {
+						if firstIdx == -1 || pos < firstIdx {
+							firstIdx = pos
+						}
+					}
+				}
+				if firstIdx != -1 {
+					cleaned = strings.TrimSpace(cleaned[firstIdx:])
+				} else {
+					// Pure reasoning monologue with no actual report body
+					return ""
 				}
 			}
 		}
@@ -112,11 +238,10 @@ func CleanAIOutput(raw string) string {
 		cleaned = dedentCommonSpaces(cleaned)
 	}
 
-	// 2. Strip leading conversational preamble before ```markdown or # 🛡️ if present
-	if titleIdx := strings.Index(cleaned, "# 🛡️"); titleIdx > 0 && titleIdx < 300 {
+	// 2. Strip leading conversational preamble before line-initial H1 report title if present
+	if titleIdx := findLineInitialReportStart(cleaned); titleIdx > 0 && titleIdx < 400 {
 		prefix := strings.TrimSpace(cleaned[:titleIdx])
 		if !strings.Contains(prefix, "\n#") {
-			// Check if preamble opened an outer ```markdown / ```md / ``` fence
 			openedFence := false
 			for _, line := range strings.Split(prefix, "\n") {
 				t := strings.ToLower(strings.TrimSpace(line))
@@ -137,7 +262,14 @@ func CleanAIOutput(raw string) string {
 	cleaned = unwrapMarkdownFence(cleaned)
 
 	cleaned = strings.TrimPrefix(cleaned, "Let's assemble the text.")
-	return strings.TrimSpace(cleaned)
+	cleaned = strings.TrimSpace(cleaned)
+
+	// Final safety check: if reasoning monologue still dominates, reject it
+	if LooksLikeReasoningMonologue(cleaned) {
+		return ""
+	}
+
+	return NormalizeReportMarkdown(cleaned)
 }
 
 func unwrapMarkdownFence(s string) string {
@@ -199,16 +331,16 @@ func ExtractBestAIAnalysis(mainContent, reasoning string, finishReason string) s
 	isTruncated := finishReason == "length" || isAbruptlyCut(cleanedMain)
 
 	isComplete := func(s string) bool {
-		return strings.Contains(s, "меры защиты") ||
+		return strings.Contains(s, "План устранения") ||
+			strings.Contains(s, "меры защиты") ||
 			strings.Contains(s, "Меры защиты") ||
 			strings.Contains(s, "Action Plan") ||
 			strings.Contains(s, "Ключевой вывод") ||
-			strings.Contains(s, "Рекомендации") ||
-			strings.Contains(s, "План")
+			strings.Contains(s, "Рекомендации")
 	}
 
 	// If main content has complete sections and isn't truncated, use it
-	if cleanedMain != "" && (!isTruncated || isComplete(cleanedMain)) {
+	if cleanedMain != "" && !isTruncated && isComplete(cleanedMain) {
 		return trimAbruptEnding(cleanedMain)
 	}
 
@@ -577,130 +709,112 @@ func BuildTechnicalReport(m *IncidentManifest) string {
 	return sb.String()
 }
 
-// BuildDeterministicExecutiveReport produces a standalone executive report formatted strictly according to the AI prompt schema.
+// BuildDeterministicExecutiveReport produces a standalone executive report formatted strictly according to the unified 4-section Russian Markdown schema.
 // Used when the audit is run in express mode (no LLM) or if LLM encounters an offline error.
 func BuildDeterministicExecutiveReport(m *IncidentManifest) string {
+	ds := BuildLLMDataset(m)
 	var sb strings.Builder
 
-	maxCVSS := 0.0
-	cveCount := 0
-	hasRemoteAccess := false
+	riskLabel := "🟢 Низкий"
+	valueReason := "узел работает в штатном режиме, критических дефектов не выявлено."
+	execSummary := "Сетевой узел функционирует в штатном режиме. Критических уязвимостей или опасных незащищенных служб на периметре не зафиксировано, достаточно планового мониторинга."
 
-	for _, s := range m.OpenServices {
-		for _, c := range s.ReportedCVEs {
-			cveCount++
-			if c.CVSS > maxCVSS {
-				maxCVSS = c.CVSS
-			}
-		}
-		if s.Port == 22 || s.Port == 3389 || s.Port == 445 || s.Port == 21 || s.Port == 23 {
-			hasRemoteAccess = true
-		}
+	if ds.Host.OverallRisk == "КРИТИЧЕСКИЙ" {
+		riskLabel = "🔴 Критический"
+		valueReason = "компрометация данного узла создает непосредственную угрозу всему сетевому периметру."
+		execSummary = "На хосте выявлены критические уязвимости высшего приоритета, позволяющие внешнему злоумышленнику получить удаленный контроль над сервером. Для бизнеса это означает прямой риск утечки конфиденциальных данных, простоя ключевых сервисов и запуска программ-вымогателей. Требуется немедленная изоляция и патчинг."
+	} else if ds.Host.OverallRisk == "СРЕДНИЙ" {
+		riskLabel = "🟡 Средний"
+		valueReason = "открытые административные и сетевые службы расширяют поверхность атаки и требуют усиления защиты."
+		execSummary = "Критических эксплойтов с высоким рейтингом CVSS не зафиксировано, однако открытые службы удаленного доступа, нешифрованные протоколы или устаревшее ПО создают риск перебора паролей и несанкционированного входа. Рекомендуется ограничить сетевую видимость и запланировать обновление."
 	}
 
-	severityHeader := "## 🚨 Уровень критичности / Ценность инцидента: 🟢 НИЗКИЙ"
-	incidentValue := "Низкая"
-	threatSummary := "Целевой хост находится в штатном состоянии, известных уязвимостей безопасности не выявлено."
+	sb.WriteString(fmt.Sprintf("# Отчет безопасности хоста: %s\n\n", ds.Host.IP))
 
-	if maxCVSS >= 7.0 {
-		severityHeader = fmt.Sprintf("## 🚨 Уровень критичности / Ценность инцидента: 🔴 КРИТИЧЕСКИЙ (CVSS %.1f)", maxCVSS)
-		incidentValue = "Критическая (Высокая)"
-		threatSummary = "Обнаружены критические уязвимости удаленного выполнения кода (RCE), позволяющие атакующему получить полный контроль над сервером."
-	} else if maxCVSS > 0.0 || hasRemoteAccess {
-		severityHeader = "## 🚨 Уровень критичности / Ценность инцидента: 🟡 СРЕДНИЙ"
-		incidentValue = "Средняя"
-		threatSummary = "Обнаружены службы удаленного доступа и сервисы, требующие контроля политик аутентификации и планового обновления."
-	}
+	sb.WriteString("## Резюме и уровень риска\n")
+	sb.WriteString(fmt.Sprintf("- **Уровень риска:** %s\n", riskLabel))
+	sb.WriteString(fmt.Sprintf("- **Ценность инцидента:** %s — %s\n", ds.Host.IncidentValue, valueReason))
+	sb.WriteString(fmt.Sprintf("- **Ключевые метрики:** Макс. CVSS %.1f · Открытых портов: %d · Найдено CVE: %d\n", ds.Host.MaxCVSS, ds.Host.OpenPortsCount, ds.Host.TotalCVEsCount))
+	sb.WriteString(fmt.Sprintf("- **Вывод для руководства:** %s\n\n", execSummary))
 
-	sb.WriteString(fmt.Sprintf("# 🛡️ Аналитический отчет безопасности хоста: %s\n\n", m.TargetMetadata.IP))
-	sb.WriteString(severityHeader + "\n")
-	sb.WriteString(fmt.Sprintf("- **Ценность инцидента:** %s — компрометация данного узла создаст непосредственную угрозу сетевому периметру.\n", incidentValue))
-	sb.WriteString(fmt.Sprintf("- **Оценка угрозы:** %s\n\n", threatSummary))
-
-	sb.WriteString("## 📊 Сводка по хосту\n")
-	sb.WriteString("| Параметр | Значение |\n")
-	sb.WriteString("| :--- | :--- |\n")
-	sb.WriteString(fmt.Sprintf("| **Целевой узел** | `%s` |\n", m.TargetMetadata.IP))
-	sb.WriteString(fmt.Sprintf("| **Операционная система** | `%s` |\n", m.TargetMetadata.OSDetected))
-	sb.WriteString(fmt.Sprintf("| **Профиль сканирования** | `%s` |\n", m.TargetMetadata.ScanType))
-	sb.WriteString(fmt.Sprintf("| **Открытых портов** | `%d` |\n\n", len(m.OpenServices)))
-
-	// Executive Summary
-	sb.WriteString("## 💼 Экспертное резюме для руководства\n")
-	if maxCVSS >= 7.0 {
-		sb.WriteString("В ходе аудита хоста выявлены критические дефекты безопасности высшего уровня приоритета. Имеющиеся уязвимости позволяют внешнему злоумышленнику обойти защитные барьеры без знания паролей. Последствия для бизнеса включают прямую угрозу кражи корпоративных данных, установку шифровальщиков-вымогателей и остановку бизнес-процессов. Требуется безотлагательное принятие защитных мер.\n\n")
-	} else if hasRemoteAccess {
-		sb.WriteString("Сетевой периметр хоста содержит открытые сервисы удаленного доступа. Несмотря на отсутствие готовых критических эксплойтов в базе сканирования, прямая доступность консолей управления создает риск подбора учетных данных (брутфорс). Рекомендуется ограничение сетевой видимости.\n\n")
-	} else {
-		sb.WriteString("Сетевой узел функционирует в штатном регламенте. В ходе сканирования не зафиксировано критических дефектов ПО или открытых точек несанкционированного входа.\n\n")
-	}
-
-	// Detailed service breakdown
-	sb.WriteString("## 🔍 Детальный анализ сетевого периметра и уязвимостей\n\n")
-	for _, s := range m.OpenServices {
-		if len(s.ReportedCVEs) > 0 {
-			serviceMaxCVSS := 0.0
-			for _, c := range s.ReportedCVEs {
-				if c.CVSS > serviceMaxCVSS {
-					serviceMaxCVSS = c.CVSS
-				}
-			}
-
-			marker := "🟡"
-			if serviceMaxCVSS >= 7.0 {
-				marker = "🔴"
-			}
-
-			sb.WriteString(fmt.Sprintf("### %s Порт %d/%s — %s (%s %s)\n", marker, s.Port, s.Protocol, s.Service, s.Product, s.Version))
-			sb.WriteString("- **Обнаруженные CVE:**\n")
-			for _, c := range s.ReportedCVEs {
-				sb.WriteString(fmt.Sprintf("  - **%s** (`CVSS %.1f`) — %s\n", c.ID, c.CVSS, c.Type))
-			}
-			if serviceMaxCVSS >= 7.0 {
-				sb.WriteString("- **Фактор риска:** Удаленное выполнение произвольного кода (RCE), перехват привилегий суперпользователя.\n")
-				sb.WriteString("- **Требуемое действие:** Немедленно изолировать порт правилом файрвола и установить обновления безопасности.\n\n")
+	sb.WriteString("## Обнаруженные проблемы\n")
+	formatCVESummary := func(svc LLMServiceEntry) string {
+		cveParts := make([]string, 0, len(svc.TopCVEs))
+		for _, c := range svc.TopCVEs {
+			if c.BDUID != "" {
+				cveParts = append(cveParts, fmt.Sprintf("%s / %s (CVSS %.1f)", c.ID, c.BDUID, c.CVSS))
 			} else {
-				sb.WriteString("- **Фактор риска:** Умеренная уязвимость ПО, возможный вектор развития вторичной атаки.\n")
-				sb.WriteString("- **Требуемое действие:** Запланировать обновление компонента в рамках регламентного окна.\n\n")
+				cveParts = append(cveParts, fmt.Sprintf("%s (CVSS %.1f)", c.ID, c.CVSS))
 			}
-		} else if s.Port == 22 || s.Port == 3389 || s.Port == 445 || s.Port == 21 || s.Port == 23 {
-			sb.WriteString(fmt.Sprintf("### 🟡 Порт %d/%s — Служба удаленного доступа %s (%s %s)\n", s.Port, s.Protocol, s.Service, s.Product, s.Version))
-			sb.WriteString("- **Обнаруженные CVE:** Явных CVE в базе сканирования не зафиксировано.\n")
-			sb.WriteString("- **Фактор риска:** Прямой публичный доступ к консоли авторизации, риск атак перебора паролей (брутфорс).\n")
-			sb.WriteString("- **Требуемое действие:** Закрыть порт от публичной сети, перевести авторизацию на ключи/VPN с 2FA.\n\n")
+		}
+		res := strings.Join(cveParts, ", ")
+		if svc.ExtraCVEsCount > 0 {
+			res += fmt.Sprintf(" и еще %d CVE", svc.ExtraCVEsCount)
+		}
+		return res
+	}
+
+	for _, svc := range ds.CriticalServices {
+		cveSummary := formatCVESummary(svc)
+		actionText := "Немедленно изолировать порт файрволом и обновить ПО до актуальной безопасной версии."
+		if svc.FixHint != "" {
+			actionText = svc.FixHint
+		}
+		if cveSummary != "" {
+			sb.WriteString(fmt.Sprintf("- **🔴 Порт %d/%s — %s:** %s | **CVE:** %s | **Действие:** %s\n",
+				svc.Port, svc.Protocol, svc.ProductVersion, svc.RiskNote, cveSummary, actionText))
 		} else {
-			sb.WriteString(fmt.Sprintf("### 🟢 Порт %d/%s — %s (%s %s)\n", s.Port, s.Protocol, s.Service, s.Product, s.Version))
-			sb.WriteString("- **Обнаруженные CVE:** Явных CVE в базе сканирования не зафиксировано.\n")
-			sb.WriteString("- **Фактор риска:** Штатный рабочий сервис с минимальным вектором атаки.\n")
-			sb.WriteString("- **Требуемое действие:** Стандартный мониторинг системных журналов.\n\n")
+			sb.WriteString(fmt.Sprintf("- **🔴 Порт %d/%s — %s:** %s | **Действие:** Немедленно закрыть внешний доступ к порту и усилить аутентификацию.\n",
+				svc.Port, svc.Protocol, svc.ProductVersion, svc.RiskNote))
 		}
 	}
 
-	// Attack Vector
-	sb.WriteString("## 🎯 Сценарий возможной атаки\n")
-	if maxCVSS >= 7.0 {
-		sb.WriteString("1. **Внешняя разведка:** Сканирование периметра выявляет доступные службы и устаревшие версии библиотек.\n")
-		sb.WriteString("2. **Первоначальное проникновение:** Отправка эксплойта через уязвимый порт и получение непривилегированного шелла на сервере.\n")
-		sb.WriteString("3. **Эскалация привилегий и латеральное движение:** Повышение прав до root/SYSTEM, выгрузка паролей и попытка компрометации соседних узлов локальной сети.\n\n")
-	} else if hasRemoteAccess {
-		sb.WriteString("1. **Разведка портов:** Обнаружение открытых административных портов без ограничения по IP.\n")
-		sb.WriteString("2. **Атака перебором:** Автоматизированный перебор скомпрометированных словарей паролей.\n")
-		sb.WriteString("3. **Несанкционированный вход:** Доступ к учетной записи и выполнение команд в системе.\n\n")
-	} else {
-		sb.WriteString("Прямых сценариев эксплуатации обнаруженных портов в автоматическом режиме не идентифицировано.\n\n")
+	for _, svc := range ds.WarningServices {
+		if len(svc.TopCVEs) > 0 {
+			cveSummary := formatCVESummary(svc)
+			actionText := "Запланировать обновление компонента в ближайшее техническое окно."
+			if svc.FixHint != "" {
+				actionText = svc.FixHint
+			}
+			sb.WriteString(fmt.Sprintf("- **🟡 Порт %d/%s — %s:** %s | **CVE:** %s | **Действие:** %s\n",
+				svc.Port, svc.Protocol, svc.ProductVersion, svc.RiskNote, cveSummary, actionText))
+		} else {
+			sb.WriteString(fmt.Sprintf("- **🟡 Порт %d/%s — %s:** %s; явных CVE не зафиксировано, требует плановой проверки/обновления | **Действие:** Ограничить доступ по VPN/белому списку IP и перевести на защищенный протокол.\n",
+				svc.Port, svc.Protocol, svc.ProductVersion, svc.RiskNote))
+		}
 	}
 
-	// Priority Action Plan
-	sb.WriteString("## 🛠️ Первоочередные меры защиты\n")
-	if maxCVSS >= 7.0 {
-		sb.WriteString("1. **Сетевая изоляция:** Закрыть публичный доступ к портам с критическими CVE на уровне граничного межсетевого экрана.\n")
-		sb.WriteString("2. **Экстренный патчинг:** Обновить скомпрометированное ПО до актуальных безопасных версий вендора.\n")
-		sb.WriteString("3. **Аудит логов:** Проверить журналы аутентификации и системные логи на предмет предшествующих попыток вторжения.\n")
+	if len(ds.NormalServices) > 0 {
+		sb.WriteString(fmt.Sprintf("- **🟢 Штатные порты:** %s — работают в штатном режиме без выявленных CVE.\n\n", strings.Join(ds.NormalServices, ", ")))
 	} else {
-		sb.WriteString("1. **Ограничение доступа:** Настроить фильтрацию по белому списку доверенных IP-адресов.\n")
-		sb.WriteString("2. **Усиление авторизации:** Отключить вход по паролям, включить многофакторную аутентификацию (MFA).\n")
-		sb.WriteString("3. **Плановый аудит:** Проводить регулярный контрольный аудит безопасности сетевого периметра.\n")
+		sb.WriteString("- **🟢 Штатные порты:** Штатных сервисов без замечаний не зафиксировано.\n\n")
 	}
 
-	return sb.String()
+	sb.WriteString("## Сценарий атаки\n")
+	if ds.Host.OverallRisk == "КРИТИЧЕСКИЙ" {
+		sb.WriteString("1. **Разведка:** Злоумышленник сканирует периметр и определяет открытые порты с уязвимыми версиями сервисов.\n")
+		sb.WriteString("2. **Проникновение:** Выполняется эксплуатация критической CVE для удаленного запуска кода или обхода авторизации.\n")
+		sb.WriteString("3. **Последствия:** Захват привилегий на узле, кража корпоративных данных, развертывание шифровальщика или атака на соседние серверы.\n\n")
+	} else if ds.Host.OverallRisk == "СРЕДНИЙ" {
+		sb.WriteString("1. **Разведка:** Обнаружение открытых портов удаленного доступа, нешифрованных служб или баз данных.\n")
+		sb.WriteString("2. **Проникновение:** Автоматизированный подбор паролей (брутфорс) или перехват открытого сетевого трафика.\n")
+		sb.WriteString("3. **Последствия:** Несанкционированный вход в систему, чтение чувствительных данных и закрепление на сервере.\n\n")
+	} else {
+		sb.WriteString("1. **Разведка:** Внешнее сканирование выявляет только штатные сервисы без известных уязвимостей.\n")
+		sb.WriteString("2. **Проникновение:** Прямых векторов эксплуатации на уровне сетевых служб не обнаружено.\n")
+		sb.WriteString("3. **Последствия:** Риск компрометации минимален при сохранении регламента обновлений.\n\n")
+	}
+
+	sb.WriteString("## План устранения\n")
+	if ds.Host.OverallRisk == "КРИТИЧЕСКИЙ" {
+		sb.WriteString("1. **Сетевая изоляция:** Срочно ограничить доступ к критическим портам правилами межсетевого экрана (файрвола).\n")
+		sb.WriteString("2. **Обновление ПО:** Установить официальные патчи безопасности и обновить уязвимые службы до актуальных версий.\n")
+		sb.WriteString("3. **Контроль доступа и аудит:** Проверить системные логи на следы вторжения, перевести вход на ключи и 2FA.\n")
+	} else {
+		sb.WriteString("1. **Сетевая изоляция:** Закрыть лишние порты и настроить фильтрацию по белому списку доверенных IP/VPN.\n")
+		sb.WriteString("2. **Обновление ПО:** Провести плановую ревизию и обновление устаревших пакетов и библиотек.\n")
+		sb.WriteString("3. **Контроль доступа и аудит:** Включить двухфакторную аутентификацию (2FA) и регулярный ежемесячный аудит периметра.\n")
+	}
+
+	return NormalizeReportMarkdown(sb.String())
 }

@@ -860,7 +860,35 @@ body {
   align-items: center;
   flex-wrap: wrap;
   gap: 0.5rem;
-  margin-bottom: 0.6rem;
+  margin-bottom: 0.55rem;
+}
+
+.service-card-body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  font-size: 0.88rem;
+  color: #cbd5e1;
+  line-height: 1.55;
+}
+
+.service-meta-row {
+  padding-left: 0.1rem;
+}
+
+.service-meta-row.cve {
+  background: rgba(15, 23, 42, 0.55);
+  border: 1px solid rgba(239, 68, 68, 0.22);
+  border-radius: 5px;
+  padding: 0.35rem 0.6rem;
+}
+
+.service-meta-row.action {
+  color: #93c5fd;
+  background: rgba(56, 189, 248, 0.06);
+  border-left: 2px solid var(--accent-blue);
+  padding: 0.3rem 0.6rem;
+  border-radius: 0 4px 4px 0;
 }
 
 /* Report Typography & Structured Elements */
@@ -980,6 +1008,22 @@ body {
   background: rgba(239, 68, 68, 0.2);
   color: #fca5a5;
   border: 1px solid rgba(239, 68, 68, 0.45);
+  font-size: 0.75rem;
+  font-weight: 700;
+  font-family: monospace;
+  padding: 0.15rem 0.45rem;
+  border-radius: 4px;
+  margin: 0.18rem 0.25rem 0.18rem 0;
+}
+
+.bdu-pill {
+  display: inline-flex;
+  align-items: center;
+  vertical-align: middle;
+  line-height: 1.25;
+  background: rgba(56, 189, 248, 0.16);
+  color: #7dd3fc;
+  border: 1px solid rgba(56, 189, 248, 0.45);
   font-size: 0.75rem;
   font-weight: 700;
   font-family: monospace;

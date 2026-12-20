@@ -25,3 +25,6 @@ Thinking Process.txt
 # Системные файлы ОС
 .DS_Store
 Thumbs.db
+
+# Локальная сгенерированная SQLite-база БДУ ФСТЭК (в бинарник встраивается bdu_mini.json.gz)
+data/bdu_mini.db

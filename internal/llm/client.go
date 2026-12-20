@@ -51,14 +51,19 @@ func (c *Client) GenerateAnalysis(ctx context.Context, manifest *normalizer.Inci
 
 	provider := strings.ToLower(strings.TrimSpace(c.cfg.Provider))
 	if provider == "ollama" && !strings.Contains(c.cfg.Endpoint, "/v1") {
-		text, err := c.callOllamaNative(ctx, userPrompt)
+		content, thinking, err := c.callOllamaNative(ctx, userPrompt)
 		if err != nil {
 			return nil, err
 		}
-		analysis := normalizer.ExtractBestAIAnalysis(text, "", "")
+		analysis := normalizer.ExtractBestAIAnalysis(content, thinking, "")
+		rawResponse := content
+		if rawResponse == "" && thinking != "" {
+			rawResponse = thinking
+		}
 		return &AIResult{
 			Analysis:    analysis,
-			RawResponse: text,
+			Reasoning:   thinking,
+			RawResponse: rawResponse,
 		}, nil
 	}
 
@@ -100,36 +105,29 @@ func (c *Client) callOpenAICompatible(ctx context.Context, userPrompt string) (*
 		"temperature": c.cfg.Temperature,
 		"max_tokens":  maxTokens,
 		"stream":      false,
+		"enable_thinking": false,
+		"chat_template_kwargs": map[string]bool{
+			"enable_thinking": false,
+		},
 	}
 
-	bodyBytes, err := json.Marshal(payload)
-	if err != nil {
-		return nil, fmt.Errorf("ошибка кодирования запроса: %w", err)
-	}
-
-	req, err := http.NewRequestWithContext(ctx, "POST", endpoint, bytes.NewReader(bodyBytes))
-	if err != nil {
-		return nil, fmt.Errorf("ошибка создания запроса: %w", err)
-	}
-
-	req.Header.Set("Content-Type", "application/json")
-	if c.cfg.APIKey != "" {
-		req.Header.Set("Authorization", "Bearer "+c.cfg.APIKey)
-	}
-
-	resp, err := c.httpClient.Do(req)
+	respBytes, statusCode, err := c.postJSON(ctx, endpoint, payload)
 	if err != nil {
 		return nil, fmt.Errorf("ошибка соединения с TextGen/LLM сервером (%s): %w", endpoint, err)
 	}
-	defer resp.Body.Close()
 
-	respBytes, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("ошибка чтения ответа: %w", err)
+	// Automatic fallback for strict OpenAI-compatible servers that reject non-standard fields
+	if statusCode == http.StatusBadRequest || statusCode == http.StatusUnprocessableEntity {
+		delete(payload, "enable_thinking")
+		delete(payload, "chat_template_kwargs")
+		respBytes, statusCode, err = c.postJSON(ctx, endpoint, payload)
+		if err != nil {
+			return nil, fmt.Errorf("ошибка соединения с TextGen/LLM сервером (%s): %w", endpoint, err)
+		}
 	}
 
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("LLM сервер вернул код %d: %s", resp.StatusCode, string(respBytes))
+	if statusCode != http.StatusOK {
+		return nil, fmt.Errorf("LLM сервер вернул код %d: %s", statusCode, string(respBytes))
 	}
 
 	var chatResp struct {
@@ -178,6 +176,35 @@ func (c *Client) callOpenAICompatible(ctx context.Context, userPrompt string) (*
 	}, nil
 }
 
+func (c *Client) postJSON(ctx context.Context, endpoint string, payload map[string]interface{}) ([]byte, int, error) {
+	bodyBytes, err := json.Marshal(payload)
+	if err != nil {
+		return nil, 0, fmt.Errorf("ошибка кодирования запроса: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, "POST", endpoint, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return nil, 0, fmt.Errorf("ошибка создания запроса: %w", err)
+	}
+
+	req.Header.Set("Content-Type", "application/json")
+	if c.cfg.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+c.cfg.APIKey)
+	}
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer resp.Body.Close()
+
+	respBytes, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, resp.StatusCode, fmt.Errorf("ошибка чтения ответа: %w", err)
+	}
+	return respBytes, resp.StatusCode, nil
+}
+
 func (c *Client) resolveModelName(baseEndpoint string) string {
 	if c.cfg.Model != "" && c.cfg.Model != "qwen2.5" && c.cfg.Model != "default" {
 		return c.cfg.Model
@@ -214,7 +241,7 @@ func (c *Client) resolveModelName(baseEndpoint string) string {
 	return c.cfg.Model
 }
 
-func (c *Client) callOllamaNative(ctx context.Context, userPrompt string) (string, error) {
+func (c *Client) callOllamaNative(ctx context.Context, userPrompt string) (string, string, error) {
 	endpoint := strings.TrimRight(c.cfg.Endpoint, "/")
 	if !strings.HasSuffix(endpoint, "/api/chat") {
 		if strings.HasSuffix(endpoint, "/api") {
@@ -224,6 +251,11 @@ func (c *Client) callOllamaNative(ctx context.Context, userPrompt string) (strin
 		}
 	}
 
+	maxTokens := c.cfg.MaxTokens
+	if maxTokens < 2000 {
+		maxTokens = 2500
+	}
+
 	payload := map[string]interface{}{
 		"model": c.cfg.Model,
 		"messages": []map[string]string{
@@ -231,50 +263,43 @@ func (c *Client) callOllamaNative(ctx context.Context, userPrompt string) (strin
 			{"role": "user", "content": userPrompt},
 		},
 		"stream": false,
+		"think":  false,
 		"options": map[string]interface{}{
 			"temperature": c.cfg.Temperature,
-			"num_predict": c.cfg.MaxTokens,
+			"num_predict": maxTokens,
 		},
 	}
 
-	bodyBytes, err := json.Marshal(payload)
+	respBytes, statusCode, err := c.postJSON(ctx, endpoint, payload)
 	if err != nil {
-		return "", err
+		return "", "", fmt.Errorf("ошибка подключения к Ollama (%s): %w", endpoint, err)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, "POST", endpoint, bytes.NewReader(bodyBytes))
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("ошибка подключения к Ollama (%s): %w", endpoint, err)
-	}
-	defer resp.Body.Close()
-
-	respBytes, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", err
+	if statusCode == http.StatusBadRequest || statusCode == http.StatusUnprocessableEntity {
+		delete(payload, "think")
+		respBytes, statusCode, err = c.postJSON(ctx, endpoint, payload)
+		if err != nil {
+			return "", "", fmt.Errorf("ошибка подключения к Ollama (%s): %w", endpoint, err)
+		}
 	}
 
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("Ollama вернула код %d: %s", resp.StatusCode, string(respBytes))
+	if statusCode != http.StatusOK {
+		return "", "", fmt.Errorf("Ollama вернула код %d: %s", statusCode, string(respBytes))
 	}
 
 	var ollamaResp struct {
 		Message struct {
-			Role    string `json:"role"`
-			Content string `json:"content"`
+			Role     string `json:"role"`
+			Content  string `json:"content"`
+			Thinking string `json:"thinking"`
 		} `json:"message"`
 	}
 
 	if err := json.Unmarshal(respBytes, &ollamaResp); err != nil {
-		return "", fmt.Errorf("ошибка парсинга ответа Ollama: %w", err)
+		return "", "", fmt.Errorf("ошибка парсинга ответа Ollama: %w", err)
 	}
 
-	return strings.TrimSpace(ollamaResp.Message.Content), nil
+	return strings.TrimSpace(ollamaResp.Message.Content), strings.TrimSpace(ollamaResp.Message.Thinking), nil
 }
 
 func (c *Client) TestConnection(ctx context.Context) error {

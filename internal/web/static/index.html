@@ -223,15 +223,29 @@
         </div>
       </div>
 
-      <!-- Tab 3: JSON Manifest (Strict Context) -->
+      <!-- Tab 3: JSON Dataset & Manifest (Strict Context) -->
       <div class="tab-panel" id="tab-manifest">
-        <div style="margin-bottom:0.75rem; display:flex; justify-content:space-between; align-items:center;">
-          <span style="font-size:0.8rem; color:var(--text-muted);">
-            Нормализованный структурированный JSON-манифест, передаваемый в промпт нейросети:
-          </span>
-          <button class="btn-icon" id="btn-copy-json">📋 Копировать JSON</button>
+        <div class="report-container" style="display:flex; flex-direction:column; gap:1.25rem;">
+          <div>
+            <div style="margin-bottom:0.5rem; display:flex; justify-content:space-between; align-items:center; gap:0.75rem;">
+              <span style="font-size:0.82rem; font-weight:600; color:var(--accent-blue);">
+                🎯 Компактный LLM-датасет (передается напрямую в локальную модель Qwen 4B–8B):
+              </span>
+              <button class="btn-icon" id="btn-copy-dataset">📋 Копировать датасет</button>
+            </div>
+            <pre class="json-viewer" id="json-llm-dataset">// Компактный LLM-датасет будет отображен после завершения сканирования</pre>
+          </div>
+
+          <div>
+            <div style="margin-bottom:0.5rem; display:flex; justify-content:space-between; align-items:center; gap:0.75rem;">
+              <span style="font-size:0.82rem; font-weight:600; color:var(--text-muted);">
+                📋 Полный нормализованный JSON-манифест (все порты и CVE из Nmap):
+              </span>
+              <button class="btn-icon" id="btn-copy-json">📋 Копировать манифест</button>
+            </div>
+            <pre class="json-viewer" id="json-manifest">// Манифест будет отображен после завершения сканирования</pre>
+          </div>
         </div>
-        <pre class="json-viewer" id="json-manifest">// Манифест будет отображен после завершения сканирования</pre>
       </div>
 
       <!-- Tab 4: Raw XML / Nmap Output -->

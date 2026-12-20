@@ -56,6 +56,9 @@ function setupEventListeners() {
   document.getElementById("btn-print").addEventListener("click", () => window.print());
   document.getElementById("btn-copy-json").addEventListener("click", copyJSONManifest);
 
+  const btnCopyDataset = document.getElementById("btn-copy-dataset");
+  if (btnCopyDataset) btnCopyDataset.addEventListener("click", copyLLMDataset);
+
   // Debug & verification actions
   const btnCopyRawAI = document.getElementById("btn-copy-raw-ai");
   if (btnCopyRawAI) btnCopyRawAI.addEventListener("click", copyRawAI);
@@ -261,7 +264,13 @@ function updateTaskUI(task) {
     // 4. Render Services Table
     renderServicesTable(task.manifest.open_services);
 
-    // 5. Render JSON Manifest
+    // 5. Render LLM Dataset & Full JSON Manifest
+    const datasetElem = document.getElementById("json-llm-dataset");
+    if (datasetElem) {
+      datasetElem.innerText = task.llm_dataset
+        ? JSON.stringify(task.llm_dataset, null, 2)
+        : "// Датасет не сформирован";
+    }
     document.getElementById("json-manifest").innerText = JSON.stringify(task.manifest, null, 2);
 
     // 6. Render Raw XML
@@ -305,7 +314,8 @@ function renderServicesTable(services) {
       const items = s.reported_cves
         .map((c) => {
           const cls = c.cvss >= 7.5 ? "critical" : "high";
-          return `<span class="cve-badge ${cls}" title="${escapeHtml(c.type || "")}">${escapeHtml(c.id)} (CVSS ${c.cvss})</span>`;
+          const bdu = c.bdu_id ? ` · ${escapeHtml(c.bdu_id)}` : "";
+          return `<span class="cve-badge ${cls}" title="${escapeHtml(c.type || "")}">${escapeHtml(c.id)}${bdu} (CVSS ${c.cvss})</span>`;
         })
         .join("");
       cveBadges = `<div class="cve-badge-list">${items}</div>`;
@@ -337,13 +347,31 @@ function formatReportInline(text) {
   const codeSpans = [];
   let out = escapeHtml(text);
 
-  // Protect inline code spans first so CVE/CVSS regexes don't mangle backticked text unnecessarily,
-  // except CVSS pills inside backticks like `CVSS 9.8` which we render cleanly as pills!
+  // Protect inline code spans first, converting `CVE-...`, `BDU:...`, and `CVSS ...` directly into pills
   out = out.replace(/`([^`]+)`/g, (_, inner) => {
     const trimmed = inner.trim();
+    if (/^CVE-\d{4}-\d+$/i.test(trimmed)) {
+      const idx = codeSpans.length;
+      codeSpans.push(`<span class="cve-pill">${trimmed.toUpperCase()}</span>`);
+      return `\u0000CODE${idx}\u0000`;
+    }
+    if (/^BDU:\d{4}-\d+$/i.test(trimmed)) {
+      const idx = codeSpans.length;
+      codeSpans.push(`<span class="bdu-pill">${trimmed.toUpperCase()}</span>`);
+      return `\u0000CODE${idx}\u0000`;
+    }
     if (/^CVSS\s*:?\s*\d+(?:\.\d+)?$/i.test(trimmed)) {
       const idx = codeSpans.length;
       codeSpans.push(`<span class="cvss-pill">${trimmed}</span>`);
+      return `\u0000CODE${idx}\u0000`;
+    }
+    if (/\b(?:CVE|BDU)[:\-]\d{4}-\d+\b/i.test(trimmed)) {
+      const formatted = trimmed
+        .replace(/\b(CVE-\d{4}-\d+)\b/gi, '<span class="cve-pill">$1</span>')
+        .replace(/\b(BDU:\d{4}-\d+)\b/gi, '<span class="bdu-pill">$1</span>')
+        .replace(/\b(CVSS\s*:?\s*\d+(?:\.\d+)?)\b/gi, '<span class="cvss-pill">$1</span>');
+      const idx = codeSpans.length;
+      codeSpans.push(formatted);
       return `\u0000CODE${idx}\u0000`;
     }
     const idx = codeSpans.length;
@@ -351,12 +379,14 @@ function formatReportInline(text) {
     return `\u0000CODE${idx}\u0000`;
   });
 
-  // Bold & Italic
+  // Bold & Italic (clean up redundant double colons like **Порт:** : -> **Порт:**)
+  out = out.replace(/\*\*([^*]+?):\*\*\s*:/g, "<strong>$1:</strong>");
   out = out.replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>");
   out = out.replace(/(^|[^*])\*([^*]+)\*/g, "$1<em>$2</em>");
 
-  // Inline CVE & CVSS Pills
-  out = out.replace(/\b(CVE-\d{4}-\d+)\b/g, '<span class="cve-pill">$1</span>');
+  // Inline CVE, BDU & CVSS Pills
+  out = out.replace(/\b(CVE-\d{4}-\d+)\b/gi, (m) => `<span class="cve-pill">${m.toUpperCase()}</span>`);
+  out = out.replace(/\b(BDU:\d{4}-\d+)\b/gi, (m) => `<span class="bdu-pill">${m.toUpperCase()}</span>`);
   out = out.replace(/\b(CVSS\s*(?:Рейтинг\s*)?:?\s*\d+(?:\.\d+)?)\b/gi, '<span class="cvss-pill">$1</span>');
 
   // Restore protected code spans
@@ -366,17 +396,79 @@ function formatReportInline(text) {
 
 function detectOverallSeverity(md) {
   const lines = md.split(/\r?\n/);
-  const severityLine = lines.find((l) => /^##\s*(?:🚨|Уровень критичности|Ценность инцидента)/i.test(l.trim())) || "";
-  const source = severityLine || md;
 
-  if (source.includes("🔴") || /КРИТИЧЕСК/i.test(source)) return "critical";
-  if (source.includes("🟡") || /СРЕДН|ВЫСОК/i.test(source)) return "warning";
-  if (source.includes("🟢") || /НИЗК|Штатное/i.test(source)) return "safe";
+  // 1. Check explicit risk line or header first ("- **Уровень риска:** 🔴 Критический" or "## 🚨 Уровень критичности...")
+  const riskLine =
+    lines.find((l) => /^[-*]?\s*\*?\*?Уровень риска\*?\*?:/i.test(l.trim())) ||
+    lines.find((l) => /^##\s*(?:🚨|Уровень критичности|Ценность инцидента)/i.test(l.trim())) ||
+    "";
 
-  if (md.includes("🔴") || /КРИТИЧЕСК/i.test(md)) return "critical";
-  if (md.includes("🟡") || /СРЕДН|ВЫСОК/i.test(md)) return "warning";
-  if (md.includes("🟢") || /НИЗК|Штатное/i.test(md)) return "safe";
+  if (riskLine) {
+    if (riskLine.includes("🔴") || /КРИТИЧЕСК/i.test(riskLine)) return "critical";
+    if (riskLine.includes("🟡") || /СРЕДН|ПОВЫШЕН/i.test(riskLine)) return "warning";
+    if (riskLine.includes("🟢") || /НИЗК|ШТАТН/i.test(riskLine)) return "safe";
+  }
+
+  // 2. Check service risk markers across lines (ignore negated mentions of "критических ... не выявлено")
+  const hasCriticalService = lines.some((l) => /^([-*]|###)\s*(\*\*|\[)?\s*(🔴|⛔)/.test(l.trim()));
+  if (hasCriticalService) return "critical";
+
+  const hasWarningService = lines.some((l) => /^([-*]|###)\s*(\*\*|\[)?\s*(🟡|⚠️)/.test(l.trim()));
+  if (hasWarningService) return "warning";
+
+  const hasSafeService = lines.some((l) => /^([-*]|###)\s*(\*\*|\[)?\s*(🟢|✅)/.test(l.trim()));
+  if (hasSafeService) return "safe";
+
+  // 3. Fallback text check excluding negations
+  const cleaned = md.replace(/(?:критических|уязвимостей)[^.\n]{0,40}не\s+(?:выявлено|обнаружено|найдено|зафиксировано)/gi, "");
+  if (cleaned.includes("🔴") || /КРИТИЧЕСК/i.test(cleaned)) return "critical";
+  if (cleaned.includes("🟡") || /СРЕДН|ПОВЫШЕН/i.test(cleaned)) return "warning";
+  if (cleaned.includes("🟢") || /НИЗК|ШТАТН/i.test(cleaned)) return "safe";
   return "";
+}
+
+function renderServiceBulletCard(icon, rawTitle, rawBody) {
+  let cardClass = "threat-safe";
+  let normalizedIcon = "🟢";
+  if (icon === "🔴" || icon === "⛔") {
+    cardClass = "threat-critical";
+    normalizedIcon = "🔴";
+  } else if (icon === "🟡" || icon === "⚠️") {
+    cardClass = "threat-warning";
+    normalizedIcon = "🟡";
+  }
+
+  const cleanTitle = rawTitle.replace(/:+$/, "").trim();
+  const body = rawBody.trim();
+  if (!body) {
+    return `<div class="service-incident-card ${cardClass}"><div class="service-card-title">${normalizedIcon} ${formatReportInline(cleanTitle)}</div></div>`;
+  }
+
+  // Split pipe-delimited segments (e.g. "описание | **CVE:** ... | **Действие:** ...")
+  const segments = body
+    .split(/\s*\|\s*/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  let bodyHtml = "";
+  if (segments.length > 1) {
+    const rows = segments
+      .map((seg) => {
+        if (/^\*\*Действие:?\*\*/i.test(seg)) {
+          return `<div class="service-meta-row action">${formatReportInline(seg)}</div>`;
+        }
+        if (/^\*\*CVE:?\*\*/i.test(seg)) {
+          return `<div class="service-meta-row cve">${formatReportInline(seg)}</div>`;
+        }
+        return `<div class="service-meta-row">${formatReportInline(seg)}</div>`;
+      })
+      .join("");
+    bodyHtml = `<div class="service-card-body">${rows}</div>`;
+  } else {
+    bodyHtml = `<div class="service-card-body"><div class="service-meta-row">${formatReportInline(body)}</div></div>`;
+  }
+
+  return `<div class="service-incident-card ${cardClass}"><div class="service-card-title">${normalizedIcon} ${formatReportInline(cleanTitle)}</div>${bodyHtml}</div>`;
 }
 
 // Smart AI report renderer that parses structured markdown line-by-line,
@@ -393,7 +485,7 @@ function renderAIReport(md) {
           <div class="banner-icon">🚨</div>
           <div>
             <div class="banner-title">КРИТИЧЕСКИЙ УРОВЕНЬ УГРОЗЫ • Ценность инцидента: Высокая (Критическая)</div>
-            <div class="banner-desc">Обнаружены критические уязвимости удаленного выполнения кода (RCE). Высокая вероятность полной компрометации хоста.</div>
+            <div class="banner-desc">Выявлены критические уязвимости высокого приоритета. Высокая вероятность компрометации узла.</div>
           </div>
         </div>
         <div class="banner-badge red">НЕМЕДЛЕННАЯ РЕАКЦИЯ</div>
@@ -545,16 +637,16 @@ function renderAIReport(md) {
       const title = trimmed.replace(/^##\s+/, "");
 
       if (/^(?:💼|Экспертное|Резюме)/i.test(title)) {
-        out.push(`<div class="ai-section-card exec-summary"><h2 class="report-section-title blue">${formatReportInline(title)}</h2>`);
+        out.push(`<div class="ai-section-card exec-summary"><h2 class="report-section-title blue">💼 ${formatReportInline(title.replace(/^💼\s*/, ""))}</h2>`);
         inSectionCard = true;
       } else if (/^(?:🎯|Сценарий)/i.test(title)) {
-        out.push(`<div class="ai-section-card attack-chain"><h2 class="report-section-title yellow">${formatReportInline(title)}</h2>`);
+        out.push(`<div class="ai-section-card attack-chain"><h2 class="report-section-title yellow">🎯 ${formatReportInline(title.replace(/^🎯\s*/, ""))}</h2>`);
         inSectionCard = true;
-      } else if (/^(?:🛠️|Первоочередные|Меры)/i.test(title)) {
-        out.push(`<div class="ai-section-card action-plan"><h2 class="report-section-title green">${formatReportInline(title)}</h2>`);
+      } else if (/^(?:🛠️|Первоочередные|Меры|План)/i.test(title)) {
+        out.push(`<div class="ai-section-card action-plan"><h2 class="report-section-title green">🛠️ ${formatReportInline(title.replace(/^🛠️\s*/, ""))}</h2>`);
         inSectionCard = true;
-      } else if (/^(?:🔍|Детальный|Анализ)/i.test(title)) {
-        out.push(`<h2 class="report-h2">${formatReportInline(title)}</h2>`);
+      } else if (/^(?:🔍|Обнаруженные|Детальный|Анализ)/i.test(title)) {
+        out.push(`<h2 class="report-h2">🔍 ${formatReportInline(title.replace(/^🔍\s*/, ""))}</h2>`);
       } else if (/^(?:🚨|Уровень|Ценность)/i.test(title)) {
         out.push(`<h2 class="report-h2 severity-h2">${formatReportInline(title)}</h2>`);
       } else {
@@ -563,7 +655,7 @@ function renderAIReport(md) {
       continue;
     }
 
-    // H3 (Service Incident Cards) — strictly match ### without matching ####
+    // H3 (Legacy Service Incident Cards) — strictly match ### without matching ####
     if (/^###(?!#)\s*/.test(trimmed)) {
       closeServiceCard();
       let title = trimmed.replace(/^###\s*/, "");
@@ -606,13 +698,14 @@ function renderAIReport(md) {
       continue;
     }
 
-    // Numbered Action Steps
-    const numBoldMatch = trimmed.match(/^(\d+)\.\s*\*\*(.*?)\*\*:?\s*(.*)$/);
+    // Numbered Action Steps (strip trailing ':' from label to prevent "::")
+    const numBoldMatch = trimmed.match(/^(\d+)\.\s*\*\*(.*?)\*\*\s*:?\s*(.*)$/);
     if (numBoldMatch) {
       closeUl();
-      const [, num, label, rest] = numBoldMatch;
+      const [, num, rawLabel, rest] = numBoldMatch;
+      const cleanLabel = rawLabel.replace(/:+$/, "").trim();
       const sep = rest ? ": " : "";
-      out.push(`<div class="action-step"><span class="action-step-num">${num}</span><div><strong>${formatReportInline(label)}</strong>${sep}${formatReportInline(rest)}</div></div>`);
+      out.push(`<div class="action-step"><span class="action-step-num">${num}</span><div><strong>${formatReportInline(cleanLabel)}</strong>${sep}${formatReportInline(rest)}</div></div>`);
       continue;
     }
     const numMatch = trimmed.match(/^(\d+)\.\s+(.*)$/);
@@ -620,6 +713,21 @@ function renderAIReport(md) {
       closeUl();
       const [, num, rest] = numMatch;
       out.push(`<div class="action-step"><span class="action-step-num">${num}</span><div>${formatReportInline(rest)}</div></div>`);
+      continue;
+    }
+
+    // Compact service cards from bullet format:
+    // - **🔴 Порт 80/tcp — Apache:** ... | **CVE:** ... | **Действие:** ...
+    const svcBoldBullet = trimmed.match(/^[-*]\s+\*\*(🔴|⛔|🟡|⚠️|🟢|✅)\s*(.+?)\*\*\s*:?\s*(.*)$/);
+    if (svcBoldBullet) {
+      closeServiceCard();
+      out.push(renderServiceBulletCard(svcBoldBullet[1], svcBoldBullet[2], svcBoldBullet[3]));
+      continue;
+    }
+    const svcPlainBullet = trimmed.match(/^[-*]\s+(🔴|⛔|🟡|⚠️|🟢|✅)\s+([^:]+):\s*(.*)$/);
+    if (svcPlainBullet) {
+      closeServiceCard();
+      out.push(renderServiceBulletCard(svcPlainBullet[1], svcPlainBullet[2], svcPlainBullet[3]));
       continue;
     }
 
@@ -787,6 +895,14 @@ async function reanalyzeTask() {
   } catch (err) {
     alert("Ошибка запуска анализа: " + err.message);
   }
+}
+
+function copyLLMDataset() {
+  const elem = document.getElementById("json-llm-dataset");
+  if (!elem) return;
+  navigator.clipboard.writeText(elem.innerText).then(() => {
+    alert("LLM-датасет успешно скопирован в буфер обмена!");
+  });
 }
 
 function copyJSONManifest() {

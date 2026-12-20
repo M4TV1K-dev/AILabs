@@ -194,17 +194,94 @@ func TestBuildDeterministicExecutiveReport(t *testing.T) {
 	}
 
 	execReport := BuildDeterministicExecutiveReport(manifest)
-	if !strings.Contains(execReport, "# 🛡️ Аналитический отчет безопасности хоста") {
+	if !strings.Contains(execReport, "# Отчет безопасности хоста: 192.168.1.50") {
 		t.Errorf("Expected title, got: %s", execReport)
 	}
-	if !strings.Contains(execReport, "Уровень критичности / Ценность инцидента: 🔴 КРИТИЧЕСКИЙ") {
-		t.Errorf("Expected critical banner, got: %s", execReport)
+	if !strings.Contains(execReport, "## Резюме и уровень риска") {
+		t.Errorf("Expected summary section, got: %s", execReport)
 	}
-	if !strings.Contains(execReport, "Экспертное резюме для руководства") {
-		t.Errorf("Expected executive summary, got: %s", execReport)
+	if !strings.Contains(execReport, "🔴 Критический") {
+		t.Errorf("Expected critical badge, got: %s", execReport)
 	}
-	if !strings.Contains(execReport, "  - **CVE-2021-41773**") {
-		t.Errorf("Expected nested CVE bullet line, got: %s", execReport)
+	if !strings.Contains(execReport, "## Обнаруженные проблемы") {
+		t.Errorf("Expected problems section, got: %s", execReport)
+	}
+	if !strings.Contains(execReport, "CVE-2021-41773 (CVSS 7.5)") {
+		t.Errorf("Expected inline CVE summary, got: %s", execReport)
+	}
+	if !strings.Contains(execReport, "## Сценарий атаки") || !strings.Contains(execReport, "## План устранения") {
+		t.Errorf("Expected attack path and remediation sections, got: %s", execReport)
+	}
+}
+
+func TestBuildLLMDataset_RussianTranslationAndSorting(t *testing.T) {
+	manifest := &IncidentManifest{
+		TargetMetadata: TargetMetadata{
+			IP:         "192.168.56.102",
+			OSDetected: "Linux 4.9",
+			ScanType:   "Aggressive",
+		},
+		OpenServices: []ServiceItem{
+			{
+				Port:     22,
+				Protocol: "tcp",
+				Service:  "ssh",
+				Product:  "OpenSSH",
+				Version:  "7.2p2",
+				ReportedCVEs: []CVEItem{
+					{ID: "CVE-2016-6515", CVSS: 7.8, Type: "Denial of Service"},
+					{ID: "CVE-2023-38408", CVSS: 9.8, Type: "Known Exploit Available"},
+					{ID: "CVE-2016-8858", CVSS: 7.8, Type: "DoS"},
+					{ID: "CVE-2016-10012", CVSS: 7.8, Type: "Privilege Escalation"},
+				},
+			},
+			{
+				Port:     53,
+				Protocol: "tcp",
+				Service:  "domain",
+				Product:  "tcpwrapped",
+			},
+		},
+	}
+
+	ds := BuildLLMDataset(manifest)
+	if ds.Host.OverallRisk != "КРИТИЧЕСКИЙ" {
+		t.Errorf("Expected КРИТИЧЕСКИЙ, got: %s", ds.Host.OverallRisk)
+	}
+	if ds.Host.IncidentValue != "Критическая (Высокая)" {
+		t.Errorf("Expected Критическая (Высокая), got: %s", ds.Host.IncidentValue)
+	}
+	if len(ds.CriticalServices) != 1 {
+		t.Fatalf("Expected 1 critical service, got: %d", len(ds.CriticalServices))
+	}
+	svc := ds.CriticalServices[0]
+	if svc.TopCVEs[0].ID != "CVE-2023-38408" {
+		t.Errorf("Expected highest CVSS CVE first, got: %s", svc.TopCVEs[0].ID)
+	}
+	if svc.TopCVEs[0].Type != "доступен публичный эксплойт" {
+		t.Errorf("Expected Russian translated CVE type, got: %s", svc.TopCVEs[0].Type)
+	}
+	if svc.ExtraCVEsCount != 1 {
+		t.Errorf("Expected ExtraCVEsCount=1, got: %d", svc.ExtraCVEsCount)
+	}
+	if len(ds.NormalServices) != 1 {
+		t.Errorf("Expected 1 normal service, got: %d", len(ds.NormalServices))
+	}
+}
+
+func TestNormalizeReportMarkdown_PromotesBoldHeadings(t *testing.T) {
+	raw := `# Отчет безопасности хоста: 10.0.0.1
+**Резюме и уровень риска**
+- **Уровень риска:** 🟡 Средний
+**План устранения**
+1. **Изоляция:** Закрыть порты.`
+
+	norm := NormalizeReportMarkdown(raw)
+	if !strings.Contains(norm, "## Резюме и уровень риска") {
+		t.Errorf("Expected bold heading promoted to H2, got:\n%s", norm)
+	}
+	if !strings.Contains(norm, "## План устранения") {
+		t.Errorf("Expected bold heading promoted to H2, got:\n%s", norm)
 	}
 }
 

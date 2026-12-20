@@ -149,6 +149,10 @@ func (s *Server) handleReanalyzeTask(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
 
+		if s.orchestrator.ThreatIntel != nil {
+			_, _ = s.orchestrator.ThreatIntel.EnrichManifest(task.Manifest)
+		}
+
 		s.llmClient.UpdateConfig(s.cfg.GetLLM())
 		res, err := s.llmClient.GenerateAnalysis(ctx, task.Manifest)
 		var aiSummary, rawAI, reasoning string
@@ -157,14 +161,21 @@ func (s *Server) handleReanalyzeTask(w http.ResponseWriter, r *http.Request) {
 			aiSummary = normalizer.BuildDeterministicExecutiveReport(task.Manifest)
 			rawAI = fmt.Sprintf("Ошибка вызова LLM: %v", err)
 		} else {
-			aiSummary = res.Analysis
+			aiSummary = strings.TrimSpace(res.Analysis)
 			rawAI = res.RawResponse
 			if rawAI == "" {
 				rawAI = res.Analysis
 			}
 			reasoning = res.Reasoning
-			s.orchestrator.Store.AppendLog(task.ID, "[LLM] Отчет успешно обновлен моделью!")
+			if aiSummary == "" {
+				s.orchestrator.Store.AppendLog(task.ID, "[ВНИМАНИЕ] Модель не выдала итоговый отчет (сырой ответ сохранен в отладке). Применен резервный отчет.")
+				aiSummary = normalizer.BuildDeterministicExecutiveReport(task.Manifest)
+			} else {
+				s.orchestrator.Store.AppendLog(task.ID, "[LLM] Отчет успешно обновлен моделью!")
+			}
 		}
+		ds := normalizer.BuildLLMDataset(task.Manifest)
+		task.LLMDataset = &ds
 		task.LLMReport = aiSummary
 		task.TechReport = normalizer.BuildTechnicalReport(task.Manifest)
 		task.AIResponse = rawAI
